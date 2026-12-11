@@ -21,7 +21,17 @@ const ROUND_SECS: [u16; 5] = [60, 90, 120, 180, 240];
 /// Zero waits for the host.
 const PAUSES: [u16; 4] = [20, 45, 90, 0];
 /// Seconds between events, how many come at once, and mystery boxes, for each chaos level.
-const KAOS: [(f32, usize, usize); 3] = [(24.0, 1, 1), (15.0, 1, 2), (11.0, 2, 3)];
+const KAOS: [(f32, usize, usize); 4] = [(24.0, 1, 1), (15.0, 1, 2), (11.0, 2, 3), (4.0, 1, 4)];
+/// The level where events overlap, and come twice as fast at the end.
+const FULL: u8 = 3;
+/// Events that belong together, once a round at full chaos.
+pub const COMBOS: [[Event; 3]; 5] = [
+    [Event::Deer, Event::Bombs, Event::Snowballs],
+    [Event::Glogg, Event::Potato, Event::Double],
+    [Event::Dark, Event::Grinch, Event::Bombs],
+    [Event::Storm, Event::Ice, Event::Snowballs],
+    [Event::Rain, Event::Double, Event::Runaway],
+];
 const BOT_NAMES: [&str; 12] =
     ["Nils", "Berit", "Odd", "Gunn", "Kåre", "Turid", "Roar", "Liv", "Arne", "Solveig", "Pål", "Randi"];
 
@@ -52,9 +62,11 @@ pub enum Event {
     Potato,
     /// Whoever moves when the music stops turns to ice.
     Stop,
+    /// Snowballs from every side.
+    Snowballs,
 }
 
-const EVENTS: [Event; 12] = [
+const EVENTS: [Event; 13] = [
     Event::Ice,
     Event::Dark,
     Event::Rain,
@@ -67,6 +79,7 @@ const EVENTS: [Event; 12] = [
     Event::Bombs,
     Event::Potato,
     Event::Stop,
+    Event::Snowballs,
 ];
 
 /// What a mystery box gives.
@@ -239,6 +252,8 @@ pub struct Game {
     maps: Vec<u8>,
     /// Active events and their time left, newest last.
     pub events: Vec<(Event, f32)>,
+    /// Which of `COMBOS` is on, and its time left.
+    pub combo: Option<(u8, f32)>,
     pub players: Vec<Player>,
     pub items: Vec<Item>,
     /// Mystery boxes.
@@ -271,6 +286,13 @@ pub struct Game {
     deck: Vec<Event>,
     #[serde(skip)]
     next_event: f32,
+    /// When this round's combo comes, if it has not.
+    #[serde(skip)]
+    combo_at: Option<f32>,
+    #[serde(skip)]
+    combos: Vec<usize>,
+    #[serde(skip)]
+    ball_in: f32,
     #[serde(skip)]
     sleigh_to: (f32, f32),
     #[serde(skip)]
@@ -300,6 +322,7 @@ impl Default for Game {
             level: 0,
             maps: vec![],
             events: vec![],
+            combo: None,
             players: vec![],
             items: vec![],
             boxes: vec![],
@@ -321,6 +344,9 @@ impl Default for Game {
             news_left: 0.0,
             deck: vec![],
             next_event: 0.0,
+            combo_at: None,
+            combos: vec![],
+            ball_in: 0.0,
             sleigh_to: SLEIGH,
             spawn: 0.0,
             box_in: 0.0,
@@ -538,6 +564,7 @@ impl Game {
         let word = |s: &str| s.len() < 200 && !s.chars().any(char::is_control);
         usize::from(self.level) < LEVELS.len()
             && usize::from(self.rules.kaos) < KAOS.len()
+            && self.combo.is_none_or(|c| usize::from(c.0) < COMBOS.len())
             && (1..=ROUNDS[ROUNDS.len() - 1]).contains(&self.rules.rounds)
             && self.players.len() <= MAX_PLAYERS
             && self.items.len() + self.snowballs.len() + self.rollers.len() + self.deer.len() < 1000
@@ -666,7 +693,7 @@ impl Game {
                 r.rounds = *next.unwrap_or(&r.rounds);
             }
             1 => r.secs = step_in(&ROUND_SECS, r.secs, up),
-            2 => r.kaos = if up { (r.kaos + 1).min(2) } else { r.kaos.saturating_sub(1) },
+            2 => r.kaos = if up { (r.kaos + 1).min(FULL) } else { r.kaos.saturating_sub(1) },
             3 => r.pause = step_in(&PAUSES, r.pause, up),
             _ => r.upgrades = up,
         }
@@ -794,19 +821,28 @@ impl Game {
         }
     }
 
-    fn calm(&mut self) {
+    /// Ends every event.
+    fn clear_events(&mut self) {
         self.events.clear();
+        self.combo = None;
         self.grinch = None;
         self.deer.clear();
         self.bombs.clear();
-        self.booms.clear();
         self.snowballs.clear();
+        self.potato = None;
+        for p in &mut self.players {
+            p.drunk = 0.0;
+        }
+    }
+
+    fn calm(&mut self) {
+        self.clear_events();
+        self.booms.clear();
         self.rollers.clear();
         self.icicles.clear();
         self.shards.clear();
         self.bolts.clear();
         self.shout = None;
-        self.potato = None;
         self.sleigh = SLEIGH;
     }
 
@@ -840,7 +876,9 @@ impl Game {
         self.photo = false;
         self.box_in = 6.0;
         (self.roll_in, self.icicle_in) = (8.0, 5.0);
-        self.next_event = f32::from(self.rules.secs) - 10.0;
+        let (secs, full) = (f32::from(self.rules.secs), self.rules.kaos == FULL);
+        self.next_event = secs - if full { 4.0 } else { 10.0 };
+        self.combo_at = full.then(|| secs * rnd(0.5, 0.65));
         let n = self.players.len() as f32;
         for (i, p) in self.players.iter_mut().enumerate() {
             let a = i as f32 / n * std::f32::consts::TAU;
@@ -863,7 +901,7 @@ impl Game {
             t.parcels += r.parcels;
             t.bumps += r.bumps;
             t.bumped += r.bumped;
-            (p.drunk, p.frozen) = (0.0, 0.0);
+            p.frozen = 0.0;
             p.power = None;
         }
         self.offer_upgrades();
@@ -1151,8 +1189,14 @@ impl Game {
                 .position(|p| p.id != b.by && p.online && (p.x - b.x).abs() < 3.5 && (p.y - b.y).abs() < 4.5);
             if let Some(i) = struck {
                 let by = self.players.iter().position(|p| p.id == b.by);
-                if self.hit(i, by, (b.v.0 * 0.5, b.v.1 * 0.5), "frøs") {
-                    self.players[i].frozen = 1.8;
+                if self.hit(
+                    i,
+                    by,
+                    (b.v.0 * 0.5, b.v.1 * 0.5),
+                    if by.is_some() { "frøs" } else { "truffet av en snøball" },
+                ) {
+                    // Those from nobody are many.
+                    self.players[i].frozen = if by.is_some() { 1.8 } else { 0.9 };
                 }
             }
             struck.is_none() && b.left > 0.0 && !map.solid(b.x, b.y)
@@ -1205,7 +1249,7 @@ impl Game {
             self.box_in -= dt;
         }
         if self.box_in <= 0.0 {
-            self.box_in = 10.0;
+            self.box_in = if self.rules.kaos == FULL { 5.0 } else { 10.0 };
             self.boxes.extend(self.free_spot());
         }
         for i in 0..self.players.len() {
@@ -1334,12 +1378,50 @@ impl Game {
         }
     }
 
-    fn start_event(&mut self) {
-        if self.deck.is_empty() {
+    /// Whether an event can start now.
+    fn fits(&self, e: Event) -> bool {
+        !self.has(e)
+            && match e {
+                // Standing still is no fun with deer coming. Full chaos stops everything else instead.
+                Event::Stop => self.events.is_empty() || (self.rules.kaos == FULL && self.combo.is_none()),
+                // Blind and the wrong way round is too much.
+                Event::Dark => !self.has(Event::Glogg),
+                Event::Glogg => !self.has(Event::Dark),
+                _ => true,
+            }
+    }
+
+    fn draw_event(&mut self) -> Option<Event> {
+        for _ in 0..2 {
+            if let Some(i) = self.deck.iter().rposition(|e| self.fits(*e)) {
+                return Some(self.deck.remove(i));
+            }
             self.deck = EVENTS.to_vec();
             fastrand::shuffle(&mut self.deck);
         }
-        let Some(e) = self.deck.pop().filter(|e| !self.has(*e)) else { return };
+        None
+    }
+
+    fn start_event(&mut self) {
+        if self.has(Event::Stop) || self.combo.is_some() {
+            return;
+        }
+        let Some(e) = self.draw_event() else { return };
+        if e == Event::Stop {
+            self.clear_events();
+        }
+        self.begin(e);
+    }
+
+    fn start_combo(&mut self, n: usize) {
+        self.clear_events();
+        for e in COMBOS[n] {
+            self.begin(e);
+        }
+        self.combo = Some((n as u8, EVENT_SECS));
+    }
+
+    fn begin(&mut self, e: Event) {
         let online: Vec<_> = self.players.iter().filter(|p| p.online).map(|p| p.id).collect();
         if e == Event::Potato && online.len() < 2 {
             return;
@@ -1359,7 +1441,7 @@ impl Game {
                         (from - self.wind * rnd(0.0, 70.0), 8.0 + (n as f32 + fastrand::f32()) * (H - 16.0) / 10.0)
                     });
                     // Off the map on the near side is fine; they only leave on the far side.
-                    self.deer = herd.collect();
+                    self.deer.extend(herd);
                 }
             }
             Event::Glogg => {
@@ -1394,9 +1476,26 @@ impl Game {
             *left -= dt;
             *left > 0.0
         });
+        if let Some((_, left)) = &mut self.combo {
+            *left -= dt;
+            if *left <= 0.0 {
+                self.combo = None;
+            }
+        }
+        if self.combo_at.is_some_and(|t| self.left <= t) && !self.has(Event::Stop) {
+            self.combo_at = None;
+            if self.combos.is_empty() {
+                self.combos = (0..COMBOS.len()).collect();
+                fastrand::shuffle(&mut self.combos);
+            }
+            if let Some(n) = self.combos.pop() {
+                self.start_combo(n);
+            }
+        }
         if self.left <= self.next_event && self.left > 5.0 {
             let (wait, count, _) = KAOS[usize::from(self.rules.kaos)];
-            self.next_event -= wait;
+            let rush = self.rules.kaos == FULL && self.left <= 20.0;
+            self.next_event -= if rush { wait / 2.0 } else { wait };
             for _ in 0..count {
                 self.start_event();
             }
@@ -1412,6 +1511,20 @@ impl Game {
                     _ => (rnd(4.0, W - 4.0), rnd(7.0, H - 4.0)),
                 };
                 self.bombs.push((at.0.clamp(3.0, W - 3.0), at.1.clamp(7.0, H - 3.0), 1.8));
+            }
+        }
+        if self.has(Event::Snowballs) {
+            self.ball_in -= dt;
+            if self.ball_in <= 0.0 {
+                self.ball_in = 0.07;
+                let (x, y, vx, vy) = match fastrand::u8(..4) {
+                    0 => (3.0, rnd(7.0, H - 3.0), 42.0, rnd(-18.0, 18.0)),
+                    1 => (W - 3.0, rnd(7.0, H - 3.0), -42.0, rnd(-18.0, 18.0)),
+                    2 => (rnd(3.0, W - 3.0), 7.0, rnd(-18.0, 18.0), 34.0),
+                    _ => (rnd(3.0, W - 3.0), H - 3.0, rnd(-18.0, 18.0), -34.0),
+                };
+                // Thrown by nobody.
+                self.snowballs.push(Snowball { x, y, v: (vx, vy), by: u8::MAX, left: 3.5 });
             }
         }
         if !self.has(Event::Grinch) {
@@ -1506,7 +1619,7 @@ mod tests {
 
     #[test]
     fn a_full_match_of_bots_reaches_the_podium() {
-        let rules = Rules { rounds: 6, secs: 60, kaos: 2, pause: 20, upgrades: true };
+        let rules = Rules { rounds: 6, secs: 60, kaos: FULL, pause: 20, upgrades: true };
         let mut g = Game { rules, ..Game::default() };
         for _ in 0..20 {
             g.add_bot();
@@ -1688,6 +1801,43 @@ mod tests {
         }
         assert!(g.still());
         assert!(g.players[0].frozen > 0.0 && g.players[1].frozen == 0.0);
+    }
+
+    #[test]
+    fn full_chaos_overlaps_events_and_has_one_combo_a_round() {
+        for _ in 0..20 {
+            let mut g = playing(&["A", "B"]);
+            g.rules.kaos = FULL;
+            g.end_round();
+            g.start();
+            let (mut busy, mut all, mut combos, mut had) = (0, 0, 0, false);
+            while g.phase != Phase::RoundEnd {
+                g.step(DT);
+                if g.phase == Phase::Play && g.left < g.rules.secs as f32 - 12.0 {
+                    all += 1;
+                    busy += usize::from(g.events.len() >= 2);
+                }
+                combos += usize::from(g.combo.is_some() && !had);
+                had = g.combo.is_some();
+                assert!(!(g.has(Event::Dark) && g.has(Event::Glogg)));
+                assert!(!g.has(Event::Stop) || g.events.len() == 1);
+                assert!(g.sane());
+            }
+            assert_eq!(combos, 1);
+            assert!(busy * 3 > all, "{busy} of {all}");
+        }
+    }
+
+    #[test]
+    fn snowballs_come_from_nobody_and_freeze() {
+        let mut g = playing(&["A"]);
+        let (x, y) = (g.players[0].x, g.players[0].y);
+        g.snowballs.push(Snowball { x, y, v: (1.0, 0.0), by: u8::MAX, left: 1.0 });
+        g.step(DT);
+        assert!(g.players[0].frozen > 0.5 && g.snowballs.is_empty());
+        g.begin(Event::Snowballs);
+        g.step(DT);
+        assert!(!g.snowballs.is_empty());
     }
 
     #[test]

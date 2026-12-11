@@ -42,6 +42,7 @@ To host and play on one computer, host in one terminal and join from another.
 | Esc, then Enter | Leave |
 
 On the big screen, Enter starts, B adds a bot, and the arrows change the settings.
+Set **Kaos** to FULLT for events that pile up on each other.
 
 Everyone needs the same version (`pakkekaos --update`) and, without a code, the same network.
 Use Ghostty, iTerm2 or kitty on a Mac, kitty or foot on Linux, and Windows

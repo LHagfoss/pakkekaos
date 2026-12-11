@@ -13,7 +13,7 @@ use super::{
     results,
 };
 use crate::{
-    game::{Event, Game, H, Phase, Player, Power, W},
+    game::{COMBOS, Event, Game, H, Phase, Player, Power, W},
     level::{Level, Look, Wall},
     online::State,
 };
@@ -106,8 +106,21 @@ fn event_name(e: Event) -> (&'static str, Rgb, &'static str) {
         Event::Bombs => ("JULEBOMBER!", [255, 110, 60], "Ikke stå stille"),
         Event::Potato => ("BOMBESISTEN!", [255, 80, 60], "Løp på noen for å gi bort bomba"),
         Event::Stop => ("STÅ STILLE!", RED, "Den som rører seg, fryser"),
+        Event::Snowballs => ("SNØBALLKRIG!", [205, 235, 255], "De kommer fra alle kanter"),
     }
 }
+
+/// What the host sees for each chaos level.
+const KAOS: [&str; 4] = ["Rolig", "Vanlig", "Vill", "FULLT"];
+
+/// The names of `COMBOS`, and what they mean.
+const COMBO: [(&str, &str); COMBOS.len()] = [
+    ("REINSDOMMEDAG!", "Reinsdyr, bomber og snøballer"),
+    ("JULEBORDET!", "Gløgg, bombesisten og doble poeng"),
+    ("NATTSKIFT!", "Mørkt, Grinchen og bomber"),
+    ("SNØKAOS!", "Storm, glatt is og snøballer"),
+    ("JULESALG!", "Pakkeregn, doble poeng og sleden stikker"),
+];
 
 /// A power's name, and what to do with it.
 fn power_name(p: Power) -> (&'static str, &'static str) {
@@ -211,7 +224,15 @@ fn header(f: &mut Frame, area: Rect, game: &Game, me: Option<u8>, join: Option<S
         );
     }
     if spans.is_empty() {
-        for (e, _) in &game.events {
+        // The newest, as many as fit between the title and the clock.
+        let mut room = usize::from(area.width).saturating_sub(40);
+        let fits = |e: &&(Event, f32)| {
+            let need = event_name(e.0).0.chars().count() + 2;
+            let ok = need <= room;
+            room = room.saturating_sub(need);
+            ok
+        };
+        for (e, _) in game.events.iter().rev().take_while(fits) {
             let (name, c, _) = event_name(*e);
             spans.push(Span::from(format!(" {name} ")).bold().fg(color(c)));
         }
@@ -239,7 +260,7 @@ fn settings(game: &Game) -> [(&'static str, String); SETTINGS] {
     [
         ("Runder", r.rounds.to_string()),
         ("Rundetid", secs),
-        ("Kaos", ["Rolig", "Vanlig", "Full"][usize::from(r.kaos)].into()),
+        ("Kaos", KAOS[usize::from(r.kaos)].into()),
         ("Pause", pause),
         ("Oppgraderinger", if r.upgrades { "På" } else { "Av" }.into()),
     ]
@@ -409,6 +430,9 @@ fn arena(f: &mut Frame, area: Rect, game: &Game, me: Option<u8>, time: f32) {
         }
     }
     for b in &game.snowballs {
+        // Blue edges, so they stand out from the falling snow.
+        c.rect(b.x - 2.0, b.y - 1.0, 4.0, 2.0, [130, 200, 255]);
+        c.rect(b.x - 1.0, b.y - 2.0, 2.0, 4.0, [130, 200, 255]);
         c.rect(b.x - 1.0, b.y - 1.0, 2.0, 2.0, WHITE);
     }
     for b in &game.rollers {
@@ -471,13 +495,17 @@ fn arena(f: &mut Frame, area: Rect, game: &Game, me: Option<u8>, time: f32) {
     // Close-ups keep big text above your own nisse.
     let (high, big) = if me.is_some() { (4.0 * u, 1.0 * u) } else { (7.0 * u, 1.6 * u) };
     let mid = c.w as f32 / 2.0;
-    let newest = game.events.last().filter(|e| e.1 > 7.5).map(|e| event_name(e.0));
+    // They come so fast at full chaos that the text would never go away.
+    let show = if usize::from(game.rules.kaos) + 1 == KAOS.len() { 8.5 } else { 7.5 };
+    let newest = game.events.last().filter(|e| e.1 > show).map(|e| event_name(e.0));
+    let combo = game.combo.filter(|c| c.1 > 6.5).map(|c| COMBO[usize::from(c.0)]);
     let stop = if game.still() {
         Some("STÅ STILLE!".to_string())
     } else {
         game.stop_warning().map(|s| format!("STOPP OM {}", s.ceil()))
     };
     let news = game.shout.map(|s| (power_name(s.0).0, GOLD)).or(newest.map(|e| (e.0, e.1)));
+    let news = combo.map(|c| (c.0, RED)).or(news);
     let news = stop.as_deref().map(|s| (s, RED)).or(news);
     if game.phase == Phase::Countdown && game.left > 3.0 {
         let size = (c.w as f32 / (map.name.len() as f32 * 4.0 + 4.0)).min(2.0 * u);
@@ -491,7 +519,10 @@ fn arena(f: &mut Frame, area: Rect, game: &Game, me: Option<u8>, time: f32) {
             &format!("{}", game.left.ceil().max(1.0)),
             GOLD,
         ),
-        (Phase::Play, Some((name, col))) => c.text(mid, high, big, name, col),
+        (Phase::Play, Some((name, col))) => {
+            let fits = c.w as f32 / (name.chars().count() as f32 * 4.0 + 2.0);
+            c.text(mid, high, big.min(fits), name, col);
+        }
         (Phase::Play, None) if game.left > f32::from(game.rules.secs) - 1.2 => c.text(mid, high, 2.0 * u, "LØP!", GOLD),
         (Phase::RoundEnd, _) => {
             c.each(|_, _, g| mix(g, [4, 6, 12], 0.6));
@@ -514,6 +545,7 @@ fn arena(f: &mut Frame, area: Rect, game: &Game, me: Option<u8>, time: f32) {
     }
     let what = match (by, newest) {
         _ if stop.is_some() => Some((format!(" {} ", event_name(Event::Stop).2), WHITE)),
+        _ if combo.is_some() => combo.map(|c| (format!(" {} ", c.1), WHITE)),
         // Powers that last explain themselves to whoever has them.
         (Some((w, p)), _) if p.power == Some(w) => Some((format!(" {} ", p.name), tint(p))),
         (Some((w, p)), _) => Some((format!(" {} {} ", p.name, power_name(w).1), tint(p))),

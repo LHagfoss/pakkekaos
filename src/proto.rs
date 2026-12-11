@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use crate::game::Game;
 
 pub const PORT: u16 = 7777;
-pub const VERSION: u8 = 5;
-pub const PING: &[u8] = b"PAKKEKAOS?5";
-pub const PONG: &[u8] = b"PAKKEKAOS!5";
+pub const VERSION: u8 = 6;
+pub const PING: &[u8] = b"PAKKEKAOS?6";
+pub const PONG: &[u8] = b"PAKKEKAOS!6";
 
 #[derive(Serialize, Deserialize)]
 pub enum ClientMsg {
