@@ -2,6 +2,7 @@
 
 mod arena;
 mod canvas;
+mod demo;
 mod keys;
 mod results;
 mod sound;
@@ -36,7 +37,10 @@ use ratatui::{
 use self::{arena::HostInfo, canvas::color, keys::Pad, sound::Sound};
 use crate::{
     client::{Client, Finder},
-    game::{Game, Phase},
+    game::{
+        Game, Phase,
+        demo::{Demo, STAR},
+    },
     online::{self, Place, Tunnel},
     proto::ClientMsg,
     server::Server,
@@ -74,6 +78,15 @@ struct Host {
 }
 
 impl Host {
+    /// What to type to join.
+    fn way_in(&self) -> String {
+        let place = match self.online.as_ref().and_then(|t| t.as_ref().ok()).map(Tunnel::state) {
+            Some(online::State::Open(code, _)) => format!("Kode: {code}"),
+            _ => format!("IP: {}", self.server.ip),
+        };
+        format!("{place}   Passord: {}", self.server.password)
+    }
+
     fn go_online(&mut self) {
         if let Some(Ok(tunnel)) = &self.online
             && !matches!(tunnel.state(), online::State::Failed)
@@ -98,6 +111,10 @@ struct App {
     started: Instant,
     /// The game as of this frame.
     game: Option<Arc<Game>>,
+    /// The rules, shown over the menu or the host's lobby.
+    demo: Option<Demo>,
+    /// When the last frame was.
+    last: Instant,
     /// When M was pressed.
     hushed: Option<Instant>,
     /// When Esc was pressed in a game; Enter then leaves.
@@ -111,7 +128,7 @@ struct App {
     down: Vec<KeyCode>,
 }
 
-const MENU: [&str; 3] = ["Bli med", "Vær vert (storskjerm)", "Avslutt"];
+const MENU: [&str; 4] = ["Bli med", "Vær vert (storskjerm)", "Vis reglene", "Avslutt"];
 
 pub fn run(terminal: &mut DefaultTerminal) -> io::Result<()> {
     let mut app = App {
@@ -119,6 +136,8 @@ pub fn run(terminal: &mut DefaultTerminal) -> io::Result<()> {
         error: String::new(),
         started: Instant::now(),
         game: None,
+        demo: None,
+        last: Instant::now(),
         hushed: None,
         leaving: None,
         quit: false,
@@ -138,7 +157,7 @@ pub fn run(terminal: &mut DefaultTerminal) -> io::Result<()> {
         app.steer();
         app.hear();
         terminal.draw(|f| app.draw(f))?;
-        let frame_end = Instant::now() + Duration::from_millis(if playing { 16 } else { 33 });
+        let frame_end = Instant::now() + Duration::from_millis(if playing || app.demo.is_some() { 16 } else { 33 });
         while event::poll(frame_end.saturating_duration_since(Instant::now()))? {
             match event::read()? {
                 Input::Key(key) => app.key(key),
@@ -210,6 +229,9 @@ impl App {
     }
 
     fn hear(&mut self) {
+        if let Some(demo) = &self.demo {
+            return self.sound.hear(Some(Arc::new(demo.game.clone())), Some(STAR));
+        }
         let me = if let Screen::Play(client, _) = &self.screen { Some(client.id) } else { None };
         self.sound.hear(self.game.clone(), me);
     }
@@ -231,6 +253,18 @@ impl App {
         if matches!(key.code, KeyCode::Char('m' | 'M')) && key.kind == KeyEventKind::Press && !typing {
             self.sound.muted = !self.sound.muted;
             self.hushed = Some(Instant::now());
+            return;
+        }
+        if let Some(demo) = &mut self.demo {
+            let held = key.kind == KeyEventKind::Repeat;
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('r' | 'R') if !held => self.demo = None,
+                KeyCode::Right | KeyCode::Down | KeyCode::Enter => demo.next(),
+                KeyCode::Left | KeyCode::Up => demo.back(),
+                KeyCode::Char(' ') if !held => demo.paused = !demo.paused,
+                _ => return,
+            }
+            self.sound.hear(None, None);
             return;
         }
         if matches!(self.screen, Screen::Play(..) | Screen::Host(..)) {
@@ -255,6 +289,7 @@ impl App {
                         let fields = vec![("Passord", String::new())];
                         self.screen = Screen::Form { kind: Form::Host, fields, at: 0 };
                     }
+                    2 => self.demo = Some(Demo::new()),
                     _ => self.quit = true,
                 },
                 _ => {}
@@ -392,6 +427,9 @@ impl App {
                 client.send(&msg);
             }
             Screen::Host(host) => match code {
+                KeyCode::Char('r' | 'R') if !held && host.server.game().phase == Phase::Lobby => {
+                    self.demo = Some(Demo::new());
+                }
                 KeyCode::Char('n' | 'N') if !held => host.go_online(),
                 KeyCode::Up => host.at = host.at.saturating_sub(1),
                 KeyCode::Down => host.at = (host.at + 1).min(arena::SETTINGS - 1),
@@ -428,6 +466,16 @@ impl App {
             Screen::Host(host) => Some(Arc::new(host.server.game().clone())),
             _ => None,
         };
+        let dt = self.last.elapsed().as_secs_f32().min(0.1);
+        self.last = Instant::now();
+        // Somebody started the game.
+        if self.game.as_ref().is_some_and(|g| g.phase != Phase::Lobby) {
+            self.demo = None;
+        }
+        if self.demo.as_mut().is_some_and(|d| d.step(dt)) {
+            // What changed between two scenes is not worth a sound.
+            self.sound.hear(None, None);
+        }
         if let (Screen::Play(client, _), None) = (&self.screen, &self.game) {
             let typed = (client.name.clone(), client.password.clone());
             self.screen = join_form(client.place.clone(), typed, 1);
@@ -437,6 +485,10 @@ impl App {
 
     fn draw(&self, f: &mut Frame) {
         let time = self.started.elapsed().as_secs_f32();
+        if let Some(demo) = &self.demo {
+            let join = if let Screen::Host(host) = &self.screen { Some(host.way_in()) } else { None };
+            return demo::draw(f, demo, join.as_deref(), time);
+        }
         let hint = match &self.screen {
             Screen::Host(..) if self.sure() => "Enter: stopp spillet for alle",
             _ if self.sure() => "Enter: forlat spillet",

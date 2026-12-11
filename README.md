@@ -41,6 +41,8 @@ To host and play on one computer, host in one terminal and join from another.
 | M | Mute |
 | Esc, then Enter | Leave |
 
+**Vis reglene** in the menu, or R on the big screen, acts out the rules.
+
 On the big screen, Enter starts, B adds a bot, and the arrows change the settings.
 Set **Kaos** to FULLT for events that pile up on each other.
 

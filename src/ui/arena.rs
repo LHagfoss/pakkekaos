@@ -9,7 +9,7 @@ use ratatui::{
 };
 
 use super::{
-    canvas::{Canvas, Rgb, color, mix},
+    canvas::{Canvas, Rgb, color, mix, text_width},
     results,
 };
 use crate::{
@@ -178,7 +178,11 @@ pub fn draw(f: &mut Frame, game: &Game, me: Option<u8>, host: Option<HostInfo>, 
     } else if let (true, Some(h)) = (game.adjustable() && hint.is_empty(), host) {
         // No room for the panel, so one setting at a time.
         let (name, value) = &settings(game)[h.at];
-        let start = if game.phase == Phase::Lobby { "Enter: start   B: bot   N: nett" } else { "Enter: neste runde" };
+        let start = if game.phase == Phase::Lobby {
+            "Enter: start   B: bot   N: nett   R: regler"
+        } else {
+            "Enter: neste runde"
+        };
         let text = format!("{start}   ▲▼ {name}: ◀ {value} ▶");
         f.render_widget(Line::from(text).centered().fg(color(GOLD)), foot);
         return;
@@ -186,7 +190,7 @@ pub fn draw(f: &mut Frame, game: &Game, me: Option<u8>, host: Option<HostInfo>, 
     if !hint.is_empty() {
         f.render_widget(Line::from(hint).centered().fg(color(GOLD)), foot);
     } else if game.phase == Phase::Lobby {
-        let start = if me.is_some() { "venter på start" } else { "Enter: start   B: legg til bot" };
+        let start = if me.is_some() { "venter på start" } else { "Enter: start   R: vis reglene   B: legg til bot" };
         if me.is_none() {
             let text = format!("{start}   ▲▼ ◀▶: innstillinger   M: lyd   Esc: ut");
             f.render_widget(Line::from(text).centered().fg(color([150, 170, 190])), foot);
@@ -350,7 +354,7 @@ fn hash(x: i32, y: i32) -> u32 {
     (h ^ (h >> 13)).wrapping_mul(1_274_126_177) >> 16
 }
 
-fn arena(f: &mut Frame, area: Rect, game: &Game, me: Option<u8>, time: f32) {
+pub fn arena(f: &mut Frame, area: Rect, game: &Game, me: Option<u8>, time: f32) {
     if game.phase == Phase::Podium {
         return podium(f, area, game, time);
     }
@@ -493,7 +497,7 @@ fn arena(f: &mut Frame, area: Rect, game: &Game, me: Option<u8>, time: f32) {
     }
     let u = (c.w as f32 / 78.0).min(c.h as f32 / 40.0);
     // Close-ups keep big text above your own nisse.
-    let (high, big) = if me.is_some() { (4.0 * u, 1.0 * u) } else { (7.0 * u, 1.6 * u) };
+    let (high, big) = if me.is_some() { (4.0 * u, u.max(1.0)) } else { (7.0 * u, 1.6 * u) };
     let mid = c.w as f32 / 2.0;
     // They come so fast at full chaos that the text would never go away.
     let show = if usize::from(game.rules.kaos) + 1 == KAOS.len() { 8.5 } else { 7.5 };
@@ -508,7 +512,7 @@ fn arena(f: &mut Frame, area: Rect, game: &Game, me: Option<u8>, time: f32) {
     let news = combo.map(|c| (c.0, RED)).or(news);
     let news = stop.as_deref().map(|s| (s, RED)).or(news);
     if game.phase == Phase::Countdown && game.left > 3.0 {
-        let size = (c.w as f32 / (map.name.len() as f32 * 4.0 + 4.0)).min(2.0 * u);
+        let size = (c.w as f32 / (text_width(map.name) + 5.0)).min(2.0 * u);
         c.text(mid, if me.is_some() { 5.0 * u } else { 9.0 * u }, size, map.name, WHITE);
     }
     match (game.phase, news) {
@@ -520,14 +524,14 @@ fn arena(f: &mut Frame, area: Rect, game: &Game, me: Option<u8>, time: f32) {
             GOLD,
         ),
         (Phase::Play, Some((name, col))) => {
-            let fits = c.w as f32 / (name.chars().count() as f32 * 4.0 + 2.0);
+            let fits = c.w as f32 / (text_width(name) + 3.0);
             c.text(mid, high, big.min(fits), name, col);
         }
         (Phase::Play, None) if game.left > f32::from(game.rules.secs) - 1.2 => c.text(mid, high, 2.0 * u, "LØP!", GOLD),
         (Phase::RoundEnd, _) => {
             c.each(|_, _, g| mix(g, [4, 6, 12], 0.6));
             let text = format!("RUNDE {} FERDIG", game.round);
-            c.text(mid, 5.0 * u.min(1.5), u.min(1.5), &text, GOLD);
+            c.text(mid, 5.0 * u.min(1.5), u.clamp(1.0, 1.5), &text, GOLD);
         }
         _ => {}
     }
