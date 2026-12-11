@@ -11,6 +11,7 @@ use std::{
 use crate::{
     game::Game,
     proto::{self, ClientMsg, PING, PONG, PORT, ServerMsg, VERSION},
+    server,
 };
 
 #[derive(Default)]
@@ -100,7 +101,12 @@ impl Finder {
             while let Some(list) = list.upgrade() {
                 if Instant::now() >= next {
                     next = Instant::now() + Duration::from_secs(1);
-                    for ip in [Ipv4Addr::LOCALHOST, Ipv4Addr::BROADCAST] {
+                    // Windows may send the general broadcast to some virtual network instead of the Wi-Fi.
+                    let near = match server::local_ip() {
+                        IpAddr::V4(ip) => Ipv4Addr::from(u32::from(ip) | 0xff),
+                        IpAddr::V6(_) => Ipv4Addr::BROADCAST,
+                    };
+                    for ip in [Ipv4Addr::LOCALHOST, Ipv4Addr::BROADCAST, near] {
                         let _ = socket.send_to(PING, (ip, PORT));
                     }
                 }

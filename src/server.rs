@@ -2,7 +2,7 @@
 
 use std::{
     io::{self, Write},
-    net::{Shutdown, TcpListener, TcpStream, UdpSocket},
+    net::{IpAddr, Ipv4Addr, Shutdown, TcpListener, TcpStream, UdpSocket},
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicUsize, Ordering},
@@ -34,7 +34,7 @@ impl Server {
         let listener = TcpListener::bind(("0.0.0.0", PORT))?;
         let server = Arc::new(Self {
             password,
-            ip: local_ip(),
+            ip: local_ip().to_string(),
             game: Mutex::default(),
             clients: Mutex::default(),
             connections: AtomicUsize::new(0),
@@ -84,7 +84,7 @@ impl Server {
             return Ok(());
         };
         let joined = if version != VERSION {
-            Err("Ulik versjon. Installer på nytt.")
+            Err("Ulik versjon. Kjør: pakkekaos --update")
         } else if password.trim() != self.password {
             thread::sleep(Duration::from_millis(500));
             Err("Feil passord.")
@@ -168,11 +168,11 @@ fn answer_pings() {
 }
 
 /// The address other machines reach us on. Connecting UDP sends no packets.
-fn local_ip() -> String {
+pub fn local_ip() -> IpAddr {
     let find = || {
         let s = UdpSocket::bind("0.0.0.0:0").ok()?;
         s.connect("192.0.2.1:9").ok()?;
         s.local_addr().ok()
     };
-    find().map_or_else(|| "127.0.0.1".into(), |a| a.ip().to_string())
+    find().map_or(Ipv4Addr::LOCALHOST.into(), |a| a.ip())
 }

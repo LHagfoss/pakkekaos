@@ -12,6 +12,8 @@
   .cmd { display: flex; gap: 12px; align-items: center; margin: 32px 0; padding: 16px; background: #07100c; border: 1px solid #2c4a3b; border-radius: 8px; }
   code { flex: 1; overflow-x: auto; white-space: nowrap; font-size: 15px; }
   button { font: inherit; font-size: 15px; padding: 6px 14px; border: 0; border-radius: 6px; background: #f5c451; color: #1a1405; cursor: pointer; }
+  nav { margin: 32px 0 -20px; display: flex; gap: 8px; } nav button { background: #16281f; color: inherit; }
+  nav button[aria-pressed=true] { background: #f5c451; color: #1a1405; }
   li { margin: 6px 0; } ol { padding-left: 24px; } a { color: #f5c451; }
 </style>
 </head>
@@ -19,15 +21,27 @@
 <main>
   <h1>PAKKEKAOS</h1>
   <p>Grab presents. Get them to the sleigh. Knock them out of everyone else's hands.</p>
+  <nav><button data-os="unix">Mac and Linux</button><button data-os="windows">Windows</button></nav>
   <div class="cmd"><code id="c">curl -fsSL https://pakkekaos.lhagfoss.com/install | bash</code><button id="b">Copy</button></div>
   <ol>
-    <li>Open <b>Terminal</b> (press ⌘ Space and type "terminal").</li>
+    <li id="open">Open <b>Terminal</b> (on a Mac, press ⌘ Space and type "terminal").</li>
     <li>Paste the line above and press Enter.</li>
     <li>Run the command it shows you, then choose <b>Bli med</b>.</li>
   </ol>
   <p><a href="/github">Source on GitHub</a></p>
 </main>
 <script>
+  const unix = [document.getElementById('c').textContent, document.getElementById('open').innerHTML];
+  const windows = ['irm https://pakkekaos.lhagfoss.com/install.ps1 | iex', 'Open <b>PowerShell</b> (press the Windows key and type "powershell").'];
+  const tabs = [...document.querySelectorAll('nav button')];
+  function show(os) {
+    const [cmd, open] = os === 'windows' ? windows : unix;
+    document.getElementById('c').textContent = cmd;
+    document.getElementById('open').innerHTML = open;
+    tabs.forEach(t => t.setAttribute('aria-pressed', t.dataset.os === os));
+  }
+  tabs.forEach(t => t.onclick = () => show(t.dataset.os));
+  show(navigator.userAgent.includes('Windows') ? 'windows' : 'unix');
   const b = document.getElementById('b');
   b.onclick = async () => {
     await navigator.clipboard.writeText(document.getElementById('c').textContent);

@@ -1,13 +1,25 @@
 mod client;
 mod game;
+mod level;
 mod proto;
 mod server;
 mod ui;
+mod update;
+
+use clap::Parser;
+
+/// A frantic multiplayer Christmas party game. Run it without options to play.
+#[derive(Parser)]
+#[command(version)]
+struct Args {
+    /// Get the newest version
+    #[arg(long)]
+    update: bool,
+}
 
 fn main() -> std::io::Result<()> {
-    if std::env::args().nth(1).as_deref() == Some("--version") {
-        println!("pakkekaos {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
+    if Args::parse().update {
+        return update::run();
     }
     ratatui::run(ui::run)
 }

@@ -1,3 +1,4 @@
 /install https://raw.githubusercontent.com/LHagfoss/pakkekaos/main/scripts/install.sh 302
 /install.sh https://raw.githubusercontent.com/LHagfoss/pakkekaos/main/scripts/install.sh 302
+/install.ps1 https://raw.githubusercontent.com/LHagfoss/pakkekaos/main/scripts/install.ps1 302
 /github https://github.com/LHagfoss/pakkekaos 302

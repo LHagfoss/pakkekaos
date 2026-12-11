@@ -6,10 +6,16 @@ pub type Rgb = [u8; 3];
 
 /// Apple Terminal before macOS 26 has no truecolor, so fall back to 256 colours.
 pub fn color([r, g, b]: Rgb) -> Color {
-    static TRUE: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var("COLORTERM").is_ok_and(|v| v == "truecolor" || v == "24bit"));
+    static TRUE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        cfg!(windows) || std::env::var("COLORTERM").is_ok_and(|v| v == "truecolor" || v == "24bit")
+    });
     if *TRUE {
         return Color::Rgb(r, g, b);
+    }
+    // The coloured steps are too far apart for dark greys.
+    let (low, high) = (r.min(g).min(b), r.max(g).max(b));
+    if high - low < 20 && high < 230 {
+        return Color::Indexed(232 + (high.saturating_sub(3) / 10).min(23));
     }
     let step = |v: u8| {
         if v < 48 {

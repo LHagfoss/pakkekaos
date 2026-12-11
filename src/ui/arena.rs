@@ -12,13 +12,17 @@ use super::{
     canvas::{Canvas, Rgb, color, mix},
     results,
 };
-use crate::game::{CHIMNEYS, Event, Game, H, Phase, Player, Power, TREES, W, on_pond};
+use crate::{
+    game::{Event, Game, H, Phase, Player, Power, W},
+    level::{Level, Look, Wall},
+};
 
 pub const GOLD: Rgb = [255, 205, 70];
 pub const RED: Rgb = [230, 60, 55];
 pub const WHITE: Rgb = [245, 245, 250];
 pub const GREEN: Rgb = [70, 180, 90];
 const NIGHT: Rgb = [22, 38, 56];
+const ICE: Rgb = [44, 92, 124];
 const PLAYERS: [Rgb; 12] = [
     [255, 85, 85],
     [80, 200, 255],
@@ -102,12 +106,18 @@ fn event_name(e: Event) -> (&'static str, Rgb, &'static str) {
     }
 }
 
-fn power_name(p: Power) -> &'static str {
+/// A power's name, and what to do with it.
+fn power_name(p: Power) -> (&'static str, &'static str) {
     match p {
-        Power::Rocket => "RAKETT",
-        Power::Star => "STJERNE: løp på folk!",
-        Power::Snow => "SNØBALLER: kast med mellomrom",
-        Power::Glogg | Power::Swap => "",
+        Power::Rocket => ("RAKETT!", "Løp som en rakett"),
+        Power::Star => ("STJERNE!", "Løp på folk"),
+        Power::Snow => ("ISBALLER!", "Kast med mellomrom"),
+        Power::Giant => ("KJEMPE!", "Tramp på alle"),
+        Power::Magnet => ("MAGNET!", "Pakkene kommer til deg"),
+        Power::Freeze => ("FRYS!", "frøs alle andre"),
+        Power::Swap => ("BYTT PLASS!", "byttet plass på alle"),
+        Power::Rob => ("RAN!", "tok alles pakker"),
+        Power::Thunder => ("TORDEN!", "lynte ned lederne"),
     }
 }
 
@@ -176,7 +186,11 @@ fn header(f: &mut Frame, area: Rect, game: &Game, me: Option<u8>) {
     if let Some(p) = game.players.iter().find(|p| me == Some(p.id))
         && let Some(w) = p.power
     {
-        spans.push(Span::from(format!("{} {}s ", power_name(w), p.power_left.ceil())).bold().fg(color(GOLD)));
+        spans.push(
+            Span::from(format!("{} {} {}s ", power_name(w).0, power_name(w).1, p.power_left.ceil()))
+                .bold()
+                .fg(color(GOLD)),
+        );
     }
     if spans.is_empty() {
         for (e, _) in &game.events {
@@ -235,7 +249,7 @@ fn panel(f: &mut Frame, area: Rect, game: &Game, me: Option<u8>, host: Option<Ho
             lines.push(Line::from(format!("  {name:<15}{value}")).fg(color(c)));
         }
         let r = &game.rules;
-        let secs = u32::from(r.rounds) * u32::from(r.secs + 3) + u32::from(r.rounds - 1) * u32::from(r.pause) + 10;
+        let secs = u32::from(r.rounds) * u32::from(r.secs + 5) + u32::from(r.rounds - 1) * u32::from(r.pause) + 10;
         let sound = if h.muted { "av" } else { "på" };
         lines.extend([
             Line::from(format!("  Hele spillet: ca. {} min", secs.div_ceil(60))).fg(color([150, 170, 190])),
@@ -277,26 +291,28 @@ fn arena(f: &mut Frame, area: Rect, game: &Game, me: Option<u8>, time: f32) {
         return podium(f, area, game, time);
     }
     let ice = game.has(Event::Ice);
-    let ground = if ice { [44, 92, 124] } else { NIGHT };
+    let map = game.map();
+    let ground = if ice { ICE } else { map.ground };
     let mine = game.players.iter().find(|p| me == Some(p.id));
     let mut c = match mine {
         Some(p) => Canvas::zoom(area, (p.x, p.y - 1.5), (W, H), ground),
         None => Canvas::fit(area, W, H, ground),
     };
-    if !ice {
-        c.each(|x, y, g| if on_pond(x, y) { [44, 92, 124] } else { g });
-    }
+    c.each(|x, y, g| floor(map, x, y, g, time));
     speckle(&mut c);
 
     let sleigh = game.sleigh;
-    for (x, y) in CHIMNEYS {
-        c.sprite(x, y, &CHIMNEY, paint);
+    for (x, y) in map.chimneys {
+        c.sprite(*x, *y, &CHIMNEY, paint);
     }
     if game.has(Event::Double) {
         c.ring(sleigh.0, sleigh.1, 11.0 + (time * 4.0).sin(), 1.5, GOLD);
     }
-    for t in TREES {
+    for t in map.trees {
         c.sprite(t.0, t.1, &TREE, paint);
+    }
+    for w in map.walls {
+        wall(&mut c, w);
     }
     c.sprite(sleigh.0, sleigh.1, &SLED, paint);
     for i in &game.items {
@@ -320,6 +336,12 @@ fn arena(f: &mut Frame, area: Rect, game: &Game, me: Option<u8>, time: f32) {
     for (n, (x, y)) in game.boxes.iter().enumerate() {
         c.sprite(*x, y + (time * 3.0 + n as f32).sin() * 0.7, &BOX, paint);
     }
+    for (x, y, left) in &game.icicles {
+        // The shadow grows until it lands.
+        let size = 5.0 * (1.2 - left * 0.6);
+        c.each(|px, py, g| if (px - x).hypot((py - y) * 1.4) < size { mix(g, [6, 10, 20], 0.65) } else { g });
+        c.ring(*x, *y, 5.5, 0.7, [120, 200, 240]);
+    }
     let mut crew: Vec<_> = game.players.iter().filter(|p| p.online).collect();
     crew.sort_by(|a, b| a.y.total_cmp(&b.y));
     for p in &crew {
@@ -327,6 +349,25 @@ fn arena(f: &mut Frame, area: Rect, game: &Game, me: Option<u8>, time: f32) {
     }
     for b in &game.snowballs {
         c.rect(b.x - 1.0, b.y - 1.0, 2.0, 2.0, WHITE);
+    }
+    for b in &game.rollers {
+        roller(&mut c, (b.x, b.y), b.v, time);
+    }
+    for (x, y, left) in &game.icicles {
+        c.sprite(*x, y - 3.0 - left * 60.0, &["WIIIW", "WIIIW", ".WIW.", ".WIW.", ".WIW.", "..W..", "..W.."], frost);
+    }
+    for (x, y, left) in &game.shards {
+        let d = (0.4 - left) * 18.0;
+        for n in 0..8 {
+            let a = n as f32 * 0.785;
+            c.rect(
+                x + a.cos() * d - 0.5,
+                y + a.sin() * d - 0.5,
+                1.5,
+                1.5,
+                if n % 2 == 0 { WHITE } else { [130, 220, 255] },
+            );
+        }
     }
     for (x, y) in &game.deer {
         let hop = if ((time * 8.0 + y) as i32) % 2 == 0 { -1.0 } else { 0.0 };
@@ -342,6 +383,16 @@ fn arena(f: &mut Frame, area: Rect, game: &Game, me: Option<u8>, time: f32) {
         let size = 10.0 * (1.2 - left * 1.4);
         c.ring(*x, *y, size, size * left * 2.0, if *left > 0.3 { WHITE } else { [255, 150, 60] });
     }
+    for (x, y, left) in &game.bolts {
+        if (left * 14.0) as i32 % 2 == 0 {
+            let mut at = y + 2.0;
+            while at > y - 90.0 {
+                let side = (hash(at as i32, *x as i32) % 7) as f32 - 3.0;
+                c.rect(x + side - 1.0, at, 2.5, 3.0, if side > 0.0 { GOLD } else { WHITE });
+                at -= 2.0;
+            }
+        }
+    }
     if let Some((x, y)) = game.grinch {
         let pal = |k| if k == b'K' { Some([20, 60, 20]) } else { paint(k) };
         c.sprite(x, y, &["..RRW", ".RRR.", ".GGG.", "GKGKG", "GGGGG", ".RRR.", ".G.G."], pal);
@@ -353,21 +404,28 @@ fn arena(f: &mut Frame, area: Rect, game: &Game, me: Option<u8>, time: f32) {
         c.each(|_, _, g| mix(g, [4, 6, 12], 0.45));
     }
     let blow = if game.has(Event::Storm) { game.wind } else { 0.0 };
-    snow(&mut c, time, blow);
+    if !map.indoor || blow != 0.0 {
+        snow(&mut c, time, blow);
+    }
     let u = (c.w as f32 / 78.0).min(c.h as f32 / 40.0);
     // Close-ups keep big text above your own nisse.
     let (high, big) = if me.is_some() { (4.0 * u, 1.0 * u) } else { (7.0 * u, 1.6 * u) };
     let mid = c.w as f32 / 2.0;
     let newest = game.events.last().filter(|e| e.1 > 7.5).map(|e| event_name(e.0));
-    match (game.phase, newest) {
-        (Phase::Countdown, _) => c.text(
+    let news = game.shout.map(|s| (power_name(s.0).0, GOLD)).or(newest.map(|e| (e.0, e.1)));
+    if game.phase == Phase::Countdown && game.left > 3.0 {
+        let size = (c.w as f32 / (map.name.len() as f32 * 4.0 + 4.0)).min(2.0 * u);
+        c.text(mid, if me.is_some() { 5.0 * u } else { 9.0 * u }, size, map.name, WHITE);
+    }
+    match (game.phase, news) {
+        (Phase::Countdown, _) if game.left <= 3.0 => c.text(
             mid,
             if me.is_some() { 9.0 * u } else { c.h as f32 / 2.0 },
             3.0 * u,
             &format!("{}", game.left.ceil().max(1.0)),
             GOLD,
         ),
-        (Phase::Play, Some((name, col, _))) => c.text(mid, high, big, name, col),
+        (Phase::Play, Some((name, col))) => c.text(mid, high, big, name, col),
         (Phase::Play, None) if game.left > f32::from(game.rules.secs) - 1.2 => c.text(mid, high, 2.0 * u, "LØP!", GOLD),
         (Phase::RoundEnd, _) => {
             c.each(|_, _, g| mix(g, [4, 6, 12], 0.6));
@@ -384,15 +442,24 @@ fn arena(f: &mut Frame, area: Rect, game: &Game, me: Option<u8>, time: f32) {
         results::draw(f, skip, game, me);
         return;
     }
-    if let (Phase::Play, Some((_, col, what))) = (game.phase, newest) {
-        c.label(f.buffer_mut(), (mid as i32, (high + big * 4.0) as i32), &format!(" {what} "), col);
+    let by = game.shout.and_then(|(w, id, _)| Some((w, game.players.iter().find(|p| p.id == id)?)));
+    let what = match (by, newest) {
+        // Powers that last explain themselves to whoever has them.
+        (Some((w, p)), _) if p.power == Some(w) => Some((format!(" {} ", p.name), tint(p))),
+        (Some((w, p)), _) => Some((format!(" {} {} ", p.name, power_name(w).1), tint(p))),
+        (None, Some((_, col, what))) => Some((format!(" {what} "), col)),
+        _ => None,
+    };
+    if let (Phase::Play, Some((text, col))) = (game.phase, what) {
+        c.label(f.buffer_mut(), (mid as i32, (high + big * 4.0) as i32), &text, col);
     }
     for p in crew {
         let hidden = dark && me.is_some_and(|id| id != p.id);
         if hidden {
             continue;
         }
-        let top = p.y - 4.6 - p.carry.len() as f32 * 1.5;
+        let tall = if p.power == Some(Power::Giant) { 8.0 } else { 0.0 };
+        let top = p.y - 4.6 - tall - p.carry.len() as f32 * 1.5;
         if p.cheer > 0.0 {
             let at = c.at(p.x, top - 2.0 - (1.2 - p.cheer) * 3.0);
             c.label(f.buffer_mut(), at, &format!("+{}", p.cheered), GOLD);
@@ -438,6 +505,126 @@ fn arrow(f: &mut Frame, c: &Canvas, (x, y): (f32, f32), name: &str, col: Rgb) {
         _ => format!(" ▲ {name} ▲ "),
     };
     c.label(f.buffer_mut(), (cx, cy), &text, col);
+}
+
+/// What the ground looks like here.
+fn floor(map: &Level, x: f32, y: f32, ground: Rgb, time: f32) -> Rgb {
+    let hole = map.hole(x, y);
+    if hole < 1.0 {
+        return [6, 14, 34];
+    } else if hole < 1.25 {
+        return [150, 205, 230];
+    }
+    if let Some(b) = map.belt(x, y) {
+        // Arrowheads that travel with the belt.
+        let sideways = b.v.0 != 0.0;
+        let (along, across) = if sideways { (x, y - b.y - b.h / 2.0) } else { (y, x - b.x - b.w / 2.0) };
+        let edge = across.abs() > if sideways { b.h } else { b.w } / 2.0 - 1.0;
+        let v = b.v.0 + b.v.1;
+        let mark = ((along - time * v) * v.signum() + across.abs()).rem_euclid(8.0) < 2.0;
+        return match (edge, mark) {
+            (true, _) => [120, 120, 128],
+            (_, true) => [190, 160, 60],
+            _ => [72, 72, 80],
+        };
+    }
+    if map.slippery(x, y) {
+        // A few long scratches from skates.
+        let scratch = hash((x + y) as i32 / 2, (x - y) as i32 / 14).is_multiple_of(37);
+        return if scratch { [70, 122, 152] } else { ICE };
+    }
+    ground
+}
+
+fn frost(k: u8) -> Option<Rgb> {
+    if k == b'I' { Some([130, 220, 255]) } else { paint(k) }
+}
+
+fn wall(c: &mut Canvas, b: &Wall) {
+    let (w, h) = (b.w as i32, b.h as i32);
+    for j in 0..h {
+        for i in 0..w {
+            let side = i.min(w - 1 - i);
+            let col = match b.look {
+                Look::Crate => {
+                    // Square boxes with a cross of planks.
+                    let (u, v) = (i % 8, j % 8);
+                    if u == 0 || v == 0 || u == 7 || v == 7 {
+                        [98, 62, 34]
+                    } else if u == v || u == 7 - v {
+                        [124, 82, 46]
+                    } else {
+                        [172, 120, 70]
+                    }
+                }
+                Look::House => {
+                    let roof = 4;
+                    let door = (i - w / 2).abs() < 2 && j > h - 5;
+                    let window = (3..6).contains(&side) && (roof + 1..roof + 4).contains(&j);
+                    if j < roof {
+                        if side < roof - 1 - j {
+                            continue;
+                        }
+                        // Icing with sweets, dripping at the edge.
+                        match (j, hash(i + b.x as i32, j) % 7) {
+                            (1 | 2, 0) => RED,
+                            (1 | 2, 1) => GREEN,
+                            _ => WHITE,
+                        }
+                    } else if j == roof && i % 3 == 0 {
+                        WHITE
+                    } else if door {
+                        [92, 48, 26]
+                    } else if window {
+                        [255, 220, 120]
+                    } else if side == 0 || j == h - 1 {
+                        [130, 74, 36]
+                    } else {
+                        [168, 100, 52]
+                    }
+                }
+                Look::Candy => {
+                    if (i + j).rem_euclid(4) < 2 {
+                        RED
+                    } else {
+                        WHITE
+                    }
+                }
+                Look::Rock => {
+                    let ragged = (hash(i + b.x as i32, 1) % 2) as i32;
+                    let deep = j.min(h - 1 - j);
+                    if side + deep < 2 || (deep == 0 && ragged == 0) {
+                        continue;
+                    }
+                    let light = 1.0 - j as f32 / h as f32;
+                    let crack = hash(i / 2 + b.x as i32, j + b.y as i32).is_multiple_of(9);
+                    mix([52, 58, 56], [136, 144, 138], if crack { light * 0.4 } else { light })
+                }
+            };
+            c.rect(b.x + i as f32, b.y + j as f32, 1.0, 1.0, col);
+        }
+    }
+}
+
+fn roller(c: &mut Canvas, (x, y): (f32, f32), v: (f32, f32), time: f32) {
+    const R: f32 = 6.5;
+    let roll = time * 30.0;
+    let d = v.0.hypot(v.1).max(1.0);
+    let way = (v.0 / d, v.1 / d);
+    c.each(|px, py, g| {
+        let (dx, dy) = (px - x, py - y);
+        let far = dx.hypot(dy) / R;
+        if far >= 1.0 {
+            // Its shadow.
+            let shade = (dx / R).hypot((dy - R) / 2.5) < 1.0;
+            return if shade { mix(g, [6, 10, 20], 0.5) } else { g };
+        }
+        let along = ((dx * way.0 + dy * way.1) / R).clamp(-1.0, 1.0).asin() * R - roll;
+        let across = dy * way.0 - dx * way.1;
+        let lump = hash((along / 2.5).floor() as i32, (across / 2.5).floor() as i32).is_multiple_of(4);
+        let white = mix([250, 252, 255], [120, 150, 190], (far * far * 0.6 + (dx + dy) / R * 0.3).max(0.0));
+        if lump { mix(white, [110, 140, 180], 0.45) } else { white }
+    });
 }
 
 fn speckle(c: &mut Canvas) {
@@ -492,7 +679,9 @@ fn nisse(c: &mut Canvas, p: &Player, time: f32, ground: Rgb) {
         b'P' => Some(tint(p)),
         _ => paint(k),
     };
-    if c.scale >= 1.5 {
+    if p.power == Some(Power::Giant) {
+        c.fine(p.x, p.y + bob - 4.0, 1.5, &NISSE_BIG, pal);
+    } else if c.scale >= 1.5 {
         c.close(p.x, p.y + bob, &NISSE_BIG, pal);
     } else {
         c.sprite(p.x, p.y + bob, &NISSE, pal);
@@ -502,6 +691,20 @@ fn nisse(c: &mut Canvas, p: &Player, time: f32, ground: Rgb) {
         let y = p.y + bob - 4.0 - n as f32 * 1.5;
         c.rect(p.x - 1.5, y, 3.0, 1.5, col);
         c.rect(p.x - 0.5, y, 1.0, 1.5, WHITE);
+    }
+    if p.frozen > 0.0 {
+        // About to thaw.
+        let shake = if p.frozen < 0.5 && (time * 20.0) as i32 % 2 == 0 { 0.5 } else { 0.0 };
+        c.each(|x, y, g| {
+            let (dx, dy) = ((x - p.x - shake).abs(), (y - p.y).abs());
+            if dx > 3.6 || dy > 4.4 {
+                g
+            } else if dx > 2.8 || dy > 3.6 {
+                [200, 240, 255]
+            } else {
+                mix(g, [110, 200, 250], if (x - y).rem_euclid(5.0) < 1.0 { 0.8 } else { 0.5 })
+            }
+        });
     }
 }
 

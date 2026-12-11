@@ -2,42 +2,21 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::level::{self, LEVELS, Level};
+
 pub const W: f32 = 156.0;
 pub const H: f32 = 84.0;
 /// Where the sleigh parks.
 pub const SLEIGH: (f32, f32) = (W / 2.0, H / 2.0);
-pub const TREES: [(f32, f32); 18] = [
-    (16.0, 13.0),
-    (45.0, 10.0),
-    (84.0, 13.0),
-    (118.0, 11.0),
-    (142.0, 16.0),
-    (30.0, 27.0),
-    (62.0, 24.0),
-    (106.0, 28.0),
-    (134.0, 38.0),
-    (14.0, 44.0),
-    (40.0, 48.0),
-    (114.0, 50.0),
-    (146.0, 58.0),
-    (22.0, 66.0),
-    (54.0, 64.0),
-    (80.0, 71.0),
-    (106.0, 70.0),
-    (130.0, 74.0),
-];
-/// Frozen ponds, always slippery: centre and radii.
-pub const PONDS: [(f32, f32, f32, f32); 3] =
-    [(124.0, 23.0, 11.0, 5.0), (30.0, 37.0, 12.0, 5.0), (94.0, 60.0, 10.0, 5.0)];
-/// Run into one and come out of another.
-pub const CHIMNEYS: [(f32, f32); 4] = [(64.0, 11.0), (148.0, 32.0), (94.0, 76.0), (8.0, 58.0)];
 pub const MAX_PLAYERS: usize = 12;
 const EVENT_SECS: f32 = 10.0;
+/// How many rounds the host can choose.
+const ROUNDS: [u8; 4] = [3, 5, 7, 10];
 const ROUND_SECS: [u16; 5] = [60, 90, 120, 180, 240];
 /// Zero waits for the host.
 const PAUSES: [u16; 4] = [20, 45, 90, 0];
 /// Seconds between events, how many come at once, and mystery boxes, for each chaos level.
-const KAOS: [(f32, usize, usize); 3] = [(24.0, 1, 3), (15.0, 1, 5), (11.0, 2, 8)];
+const KAOS: [(f32, usize, usize); 3] = [(24.0, 1, 1), (15.0, 1, 2), (11.0, 2, 3)];
 const BOT_NAMES: [&str; 12] =
     ["Nils", "Berit", "Odd", "Gunn", "Kåre", "Turid", "Roar", "Liv", "Arne", "Solveig", "Pål", "Randi"];
 
@@ -85,12 +64,33 @@ pub enum Power {
     Rocket,
     /// Nothing hurts, and touching others bumps them.
     Star,
-    /// Dash throws snowballs.
+    /// Dash throws freezing snowballs.
     Snow,
-    /// Reverses everyone else's controls.
-    Glogg,
+    /// Everybody changes places.
     Swap,
+    /// Everyone else turns to ice.
+    Freeze,
+    /// Big enough to flatten everyone.
+    Giant,
+    /// Presents fly to you.
+    Magnet,
+    /// Takes what everyone else carries.
+    Rob,
+    /// Lightning strikes the three leaders.
+    Thunder,
 }
+
+const POWERS: [Power; 9] = [
+    Power::Rocket,
+    Power::Star,
+    Power::Snow,
+    Power::Swap,
+    Power::Freeze,
+    Power::Giant,
+    Power::Magnet,
+    Power::Rob,
+    Power::Thunder,
+];
 
 /// Picked between rounds; lasts the match.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +149,15 @@ pub struct Snowball {
     left: f32,
 }
 
+/// A giant snowball.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Roller {
+    pub x: f32,
+    pub y: f32,
+    pub v: (f32, f32),
+    left: f32,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Player {
     pub id: u8,
@@ -162,9 +171,11 @@ pub struct Player {
     pub online: bool,
     pub dash: f32,
     pub stun: f32,
+    /// Time left as a block of ice.
+    pub frozen: f32,
     /// Time left to show the last delivery, and how much it was worth.
     pub cheer: f32,
-    pub cheered: u8,
+    pub cheered: u16,
     pub power: Option<Power>,
     pub power_left: f32,
     /// Time left with reversed controls.
@@ -197,6 +208,9 @@ pub struct Game {
     pub left: f32,
     pub round: u8,
     pub rules: Rules,
+    /// The map, and the ones still to come.
+    pub level: u8,
+    maps: Vec<u8>,
     /// Active events and their time left, newest last.
     pub events: Vec<(Event, f32)>,
     pub players: Vec<Player>,
@@ -212,6 +226,14 @@ pub struct Game {
     pub bombs: Vec<(f32, f32, f32)>,
     pub booms: Vec<(f32, f32, f32)>,
     pub snowballs: Vec<Snowball>,
+    pub rollers: Vec<Roller>,
+    /// Falling icicles, and the ones that just landed: position and time left.
+    pub icicles: Vec<(f32, f32, f32)>,
+    pub shards: Vec<(f32, f32, f32)>,
+    /// Lightning.
+    pub bolts: Vec<(f32, f32, f32)>,
+    /// The box just opened, by whom, and how long to show it.
+    pub shout: Option<(Power, u8, f32)>,
     pub news: String,
     news_left: f32,
     deck: Vec<Event>,
@@ -220,6 +242,8 @@ pub struct Game {
     spawn: f32,
     box_in: f32,
     bomb_in: f32,
+    roll_in: f32,
+    icicle_in: f32,
     golden: u8,
 }
 
@@ -230,6 +254,8 @@ impl Default for Game {
             left: 0.0,
             round: 0,
             rules: Rules::default(),
+            level: 0,
+            maps: vec![],
             events: vec![],
             players: vec![],
             items: vec![],
@@ -241,6 +267,11 @@ impl Default for Game {
             bombs: vec![],
             booms: vec![],
             snowballs: vec![],
+            rollers: vec![],
+            icicles: vec![],
+            shards: vec![],
+            bolts: vec![],
+            shout: None,
             news: String::new(),
             news_left: 0.0,
             deck: vec![],
@@ -249,6 +280,8 @@ impl Default for Game {
             spawn: 0.0,
             box_in: 0.0,
             bomb_in: 0.0,
+            roll_in: 0.0,
+            icicle_in: 0.0,
             golden: 0,
         }
     }
@@ -256,14 +289,6 @@ impl Default for Game {
 
 fn rnd(a: f32, b: f32) -> f32 {
     a + fastrand::f32() * (b - a)
-}
-
-fn in_tree(x: f32, y: f32) -> bool {
-    TREES.iter().any(|t| (x - t.0).abs() < 3.5 && (y - t.1).abs() < 4.5)
-}
-
-pub fn on_pond(x: f32, y: f32) -> bool {
-    PONDS.iter().any(|(px, py, rx, ry)| ((x - px) / rx).powi(2) + ((y - py) / ry).powi(2) < 1.0)
 }
 
 /// The next option up or down, stopping at the ends.
@@ -278,11 +303,20 @@ impl Player {
     }
 
     pub fn room(&self) -> usize {
-        if self.has(Upgrade::Sack) { 5 } else { 3 }
+        match self.power {
+            Some(Power::Magnet) => 8,
+            _ if self.has(Upgrade::Sack) => 5,
+            _ => 3,
+        }
     }
 
     fn safe(&self) -> bool {
-        !self.online || self.immune > 0.0 || self.power == Some(Power::Star)
+        !self.online || self.immune > 0.0 || matches!(self.power, Some(Power::Star | Power::Giant))
+    }
+
+    /// Knocked over or frozen.
+    pub fn helpless(&self) -> bool {
+        self.stun > 0.0 || self.frozen > 0.0
     }
 
     /// Back to the start of a round.
@@ -293,21 +327,20 @@ impl Player {
             self.dir = (0.0, 0.0);
         }
         (self.stun, self.immune, self.dash, self.cooldown, self.drunk) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        (self.frozen, self.warp) = (0.0, 0.0);
         self.power = None;
         self.carry.clear();
         self.tally = Tally::default();
     }
 
-    fn scatter(&mut self, items: &mut Vec<Item>) {
+    fn scatter(&mut self, items: &mut Vec<Item>, level: &Level) {
         let keep = if self.has(Upgrade::Helmet) && self.online { self.carry.len().div_ceil(2) } else { 0 };
         for value in self.carry.drain(keep..) {
-            items.push(Item {
-                x: (self.x + rnd(-7.0, 7.0)).clamp(3.0, W - 3.0),
-                y: (self.y + rnd(-5.0, 5.0)).clamp(3.0, H - 3.0),
-                value,
-                cold: 0.5,
-            });
+            let (x, y) = ((self.x + rnd(-7.0, 7.0)).clamp(3.0, W - 3.0), (self.y + rnd(-5.0, 5.0)).clamp(3.0, H - 3.0));
+            let (x, y) = if level.solid(x, y) { (self.x, self.y) } else { (x, y) };
+            items.push(Item { x, y, value, cold: 0.5 });
         }
+        self.frozen = 0.0;
         self.stun = 0.6;
         self.immune = 2.1;
         self.dash = 0.0;
@@ -315,7 +348,7 @@ impl Player {
 
     fn steer(
         &mut self,
-        dt: f32,
+        (dt, level): (f32, u8),
         items: &[Item],
         prey: &[(u8, f32, f32)],
         sleigh: (f32, f32),
@@ -328,7 +361,7 @@ impl Player {
         }
         self.think = rnd(0.12, 0.28);
         let blocked = self.vx.abs() + self.vy.abs() < 1.0 && self.dir != (0.0, 0.0);
-        if blocked && self.stun <= 0.0 {
+        if blocked && !self.helpless() {
             let side = if fastrand::bool() { 1.0 } else { -1.0 };
             self.dir = (self.dir.1 * side, self.dir.0 * side);
             self.think = 0.4;
@@ -349,7 +382,8 @@ impl Player {
             }
         };
         let (dx, dy) = (goal.0 - self.x, goal.1 - self.y);
-        self.dir = if dx.abs() > dy.abs() { (dx.signum(), 0.0) } else { (0.0, dy.signum()) };
+        let straight = if dx.abs() > dy.abs() { (dx.signum(), 0.0) } else { (0.0, dy.signum()) };
+        self.dir = level::way(level, (self.x, self.y), goal).unwrap_or(straight);
         let ahead = |p: &(u8, f32, f32)| {
             let (px, py) = (p.1 - self.x, p.2 - self.y);
             let along = px * self.dir.0 + py * self.dir.1;
@@ -367,17 +401,19 @@ impl Player {
     }
 
     fn try_dash(&mut self) {
-        if self.want > 0.0 && self.cooldown <= 0.0 && self.stun <= 0.0 {
+        if self.want > 0.0 && self.cooldown <= 0.0 && !self.helpless() {
             self.want = 0.0;
             self.dash = 0.2;
             self.cooldown = if self.has(Upgrade::Dash) { 0.7 } else { 1.5 };
         }
     }
 
-    fn run(&mut self, dt: f32, ice: bool, wind: f32) {
+    fn run(&mut self, dt: f32, level: &Level, ice: bool, wind: f32) {
+        let solid = self.frozen > 0.0;
         for t in [
             &mut self.dash,
             &mut self.stun,
+            &mut self.frozen,
             &mut self.cooldown,
             &mut self.immune,
             &mut self.cheer,
@@ -387,6 +423,9 @@ impl Player {
             &mut self.power_left,
         ] {
             *t = (*t - dt).max(0.0);
+        }
+        if solid && self.frozen <= 0.0 {
+            self.immune = self.immune.max(1.2);
         }
         if self.power_left <= 0.0 {
             self.power = None;
@@ -398,36 +437,39 @@ impl Player {
         }
         let dir = if self.dash > 0.0 { self.face } else { way };
         let spikes = self.has(Upgrade::Spikes);
-        let ice = !spikes && (ice || on_pond(self.x, self.y));
+        let ice = !spikes && (ice || level.slippery(self.x, self.y));
         let wind = if spikes { 0.0 } else { wind };
-        let speed = if self.stun > 0.0 {
+        let belt = level.belt(self.x, self.y).map_or((0.0, 0.0), |b| b.v);
+        let speed = if self.helpless() {
             0.0
         } else if self.dash > 0.0 {
             58.0
         } else {
             let shoes = if self.has(Upgrade::Shoes) { 5.0 } else { 0.0 };
             let rocket = if self.power == Some(Power::Rocket) { 22.0 } else { 0.0 };
-            28.0 + shoes + rocket - 12.0 * self.carry.len() as f32 / self.room() as f32
+            28.0 + shoes + rocket - 12.0 * (self.carry.len() as f32 / self.room() as f32).min(1.0)
         };
         let grip = match (self.dash > 0.0, ice) {
             (true, _) => 40.0,
             (_, true) => 1.8,
+            // Ice blocks slide.
+            _ if self.frozen > 0.0 => 2.5,
             // Letting go slides about one nisse.
             _ if dir == (0.0, 0.0) => 8.0,
             _ => 18.0,
         };
         let k = (grip * dt).min(1.0);
-        self.vx += (dir.0 * speed + wind - self.vx) * k;
-        self.vy += (dir.1 * speed - self.vy) * k;
+        self.vx += (dir.0 * speed + wind + belt.0 - self.vx) * k;
+        self.vy += (dir.1 * speed + belt.1 - self.vy) * k;
         let x = (self.x + self.vx * dt).clamp(2.0, W - 2.0);
-        if in_tree(x, self.y) && !in_tree(self.x, self.y) {
+        if level.solid(x, self.y) && !level.solid(self.x, self.y) {
             self.vx = 0.0;
         } else {
             self.vx = (x - self.x) / dt;
             self.x = x;
         }
         let y = (self.y + self.vy * dt).clamp(7.0, H - 3.0);
-        if in_tree(self.x, y) && !in_tree(self.x, self.y) {
+        if level.solid(self.x, y) && !level.solid(self.x, self.y) {
             self.vy = 0.0;
         } else {
             self.vy = (y - self.y) / dt;
@@ -437,6 +479,10 @@ impl Player {
 }
 
 impl Game {
+    pub fn map(&self) -> &'static Level {
+        level::get(self.level)
+    }
+
     pub fn join(&mut self, name: &str, bot: bool) -> Result<u8, &'static str> {
         let name: String = name.trim().chars().filter(|c| c.is_alphanumeric() || " -_".contains(*c)).take(10).collect();
         if name.is_empty() {
@@ -473,12 +519,13 @@ impl Game {
     }
 
     pub fn leave(&mut self, id: u8) {
+        let map = self.map();
         if self.phase == Phase::Lobby {
             self.players.retain(|p| p.id != id);
         } else if let Some(p) = self.players.iter_mut().find(|p| p.id == id) {
             p.online = false;
             p.dir = (0.0, 0.0);
-            p.scatter(&mut self.items);
+            p.scatter(&mut self.items, map);
         }
     }
 
@@ -494,7 +541,7 @@ impl Game {
     pub fn dash(&mut self, id: u8) {
         let Some(p) = self.players.iter_mut().find(|p| p.id == id) else { return };
         if p.power == Some(Power::Snow) && self.phase == Phase::Play {
-            if p.stun > 0.0 {
+            if p.helpless() {
                 return;
             }
             let v = (p.face.0 * 75.0, p.face.1 * 75.0);
@@ -530,7 +577,14 @@ impl Game {
         let last = self.round >= self.rules.rounds;
         let r = &mut self.rules;
         match setting {
-            0 => r.rounds = if up { r.rounds + 1 } else { r.rounds - 1 }.clamp(self.round.max(1), 10),
+            0 => {
+                let next = if up {
+                    ROUNDS.iter().find(|n| **n > r.rounds)
+                } else {
+                    ROUNDS.iter().rev().find(|n| **n < r.rounds && **n >= self.round)
+                };
+                r.rounds = *next.unwrap_or(&r.rounds);
+            }
             1 => r.secs = step_in(&ROUND_SECS, r.secs, up),
             2 => r.kaos = if up { (r.kaos + 1).min(2) } else { r.kaos.saturating_sub(1) },
             3 => r.pause = step_in(&PAUSES, r.pause, up),
@@ -552,11 +606,16 @@ impl Game {
         match self.phase {
             Phase::Lobby if !self.players.is_empty() => {
                 self.round = 0;
+                // The forest first, then the others in any order.
+                self.maps = (1..LEVELS.len() as u8).collect();
+                fastrand::shuffle(&mut self.maps);
+                self.maps.push(0);
                 self.next_round();
             }
             Phase::RoundEnd => self.after_break(),
             Phase::Podium => {
                 self.phase = Phase::Lobby;
+                self.level = 0;
                 self.round = 0;
                 self.players.retain(|p| p.online);
                 for p in &mut self.players {
@@ -590,6 +649,11 @@ impl Game {
         self.bombs.clear();
         self.booms.clear();
         self.snowballs.clear();
+        self.rollers.clear();
+        self.icicles.clear();
+        self.shards.clear();
+        self.bolts.clear();
+        self.shout = None;
         self.sleigh = SLEIGH;
     }
 
@@ -610,12 +674,18 @@ impl Game {
     fn next_round(&mut self) {
         self.round += 1;
         self.phase = Phase::Countdown;
-        self.left = 3.0;
+        self.left = 5.0;
+        if self.maps.is_empty() {
+            self.maps = (0..LEVELS.len() as u8).filter(|l| *l != self.level).collect();
+            fastrand::shuffle(&mut self.maps);
+        }
+        self.level = self.maps.pop().unwrap_or(0);
         self.calm();
         self.items.clear();
         self.boxes.clear();
         self.golden = 0;
-        self.box_in = 4.0;
+        self.box_in = 6.0;
+        (self.roll_in, self.icicle_in) = (8.0, 5.0);
         self.next_event = f32::from(self.rules.secs) - 10.0;
         let n = self.players.len() as f32;
         for (i, p) in self.players.iter_mut().enumerate() {
@@ -639,7 +709,7 @@ impl Game {
             t.parcels += r.parcels;
             t.bumps += r.bumps;
             t.bumped += r.bumped;
-            p.drunk = 0.0;
+            (p.drunk, p.frozen) = (0.0, 0.0);
             p.power = None;
         }
         self.offer_upgrades();
@@ -666,10 +736,11 @@ impl Game {
     }
 
     fn free_spot(&self) -> Option<(f32, f32)> {
+        let map = self.map();
         (0..50).map(|_| (rnd(4.0, W - 4.0), rnd(6.0, H - 4.0))).find(|&(x, y)| {
             let near = (x - SLEIGH.0).abs() < 14.0 && (y - SLEIGH.1).abs() < 9.0;
-            let pipe = CHIMNEYS.iter().any(|c| (x - c.0).abs() < 5.0 && (y - c.1).abs() < 6.0);
-            !near && !pipe && !in_tree(x, y)
+            let pipe = map.chimneys.iter().any(|c| (x - c.0).abs() < 5.0 && (y - c.1).abs() < 6.0);
+            !near && !pipe && !map.solid(x, y) && map.hole(x, y) > 1.5
         })
     }
 
@@ -711,6 +782,7 @@ impl Game {
     }
 
     fn move_players(&mut self, dt: f32) {
+        let map = self.map();
         let ice = self.has(Event::Ice);
         let wind = if self.has(Event::Storm) { 13.0 * self.wind } else { 0.0 };
         let playing = self.phase == Phase::Play;
@@ -719,14 +791,21 @@ impl Game {
         let prey: Vec<_> = self.players.iter().filter(ripe).map(|p| (p.id, p.x, p.y)).collect();
         for p in self.players.iter_mut().filter(|p| p.online) {
             if p.bot && playing {
-                p.steer(dt, &self.items, &prey, self.sleigh, &self.boxes, hurry);
+                p.steer((dt, self.level), &self.items, &prey, self.sleigh, &self.boxes, hurry);
             }
-            p.run(dt, ice, wind);
-            let pipe = CHIMNEYS.iter().position(|c| (p.x - c.0).abs() < 3.0 && (p.y - c.1).abs() < 3.5);
+            p.run(dt, map, ice, wind);
+            if playing && map.hole(p.x, p.y) < 1.0 && !p.safe() {
+                p.scatter(&mut self.items, map);
+                p.tally.bumped += 1;
+                // Time to climb out.
+                (p.frozen, p.immune) = (1.5, 3.0);
+            }
+            let pipe = map.chimneys.iter().position(|c| (p.x - c.0).abs() < 3.0 && (p.y - c.1).abs() < 3.5);
             if let Some(i) = pipe {
                 // Step off before it works again.
                 if p.warp <= 0.0 {
-                    (p.x, p.y) = CHIMNEYS[(i + fastrand::usize(1..CHIMNEYS.len())) % CHIMNEYS.len()];
+                    let all = map.chimneys;
+                    (p.x, p.y) = all[(i + fastrand::usize(1..all.len())) % all.len()];
                 }
                 p.warp = 0.4;
             }
@@ -734,20 +813,31 @@ impl Game {
         for a in 0..self.players.len() {
             for b in 0..self.players.len() {
                 let (hit, by) = (&self.players[b], &self.players[a]);
-                let ramming = by.online && (by.dash > 0.0 || by.power == Some(Power::Star));
-                if a != b && ramming && (hit.x - by.x).abs() < 4.0 && (hit.y - by.y).abs() < 5.0 {
-                    let push = (by.face.0 * 35.0, by.face.1 * 35.0);
+                let giant = by.power == Some(Power::Giant);
+                let ramming = by.online && !by.helpless() && (by.dash > 0.0 || giant || by.power == Some(Power::Star));
+                let (rx, ry, force) = if giant { (8.0, 9.0, 60.0) } else { (4.0, 5.0, 35.0) };
+                if a != b && ramming && (hit.x - by.x).abs() < rx && (hit.y - by.y).abs() < ry {
+                    let push = (by.face.0 * force, by.face.1 * force);
                     self.hit(b, Some(a), push, "dunket");
                 }
             }
         }
     }
 
-    /// Knocks a player over.
-    fn hit(&mut self, i: usize, by: Option<usize>, push: (f32, f32), how: &str) {
+    /// Turns a player to ice. A dash from anyone breaks it.
+    fn freeze(&mut self, i: usize, secs: f32) {
         let p = &mut self.players[i];
+        if !p.safe() {
+            (p.frozen, p.dash) = (secs, 0.0);
+        }
+    }
+
+    /// Knocks a player over; false if nothing hurts them now.
+    fn hit(&mut self, i: usize, by: Option<usize>, push: (f32, f32), how: &str) -> bool {
+        let map = self.map();
+        let p = &self.players[i];
         if p.safe() {
-            return;
+            return false;
         }
         let lost = p.carry.len();
         let stolen = by.filter(|b| {
@@ -756,7 +846,7 @@ impl Game {
         });
         let p = &mut self.players[i];
         let loot = stolen.and_then(|_| p.carry.pop());
-        p.scatter(&mut self.items);
+        p.scatter(&mut self.items, map);
         (p.vx, p.vy) = push;
         p.tally.bumped += 1;
         let name = p.name.clone();
@@ -771,6 +861,7 @@ impl Game {
         } else if lost > 0 {
             self.say(format!("{name} ble {how}!"));
         }
+        true
     }
 
     /// Hits everyone this close, pushing them away.
@@ -788,15 +879,30 @@ impl Game {
         self.move_players(dt);
         self.run_events(dt);
         self.fly(dt);
+        self.roll(dt);
         self.open_boxes(dt);
 
+        let map = self.map();
+        let pulls = |p: &&Player| p.online && p.power == Some(Power::Magnet) && p.carry.len() < p.room();
+        let magnets: Vec<_> = self.players.iter().filter(pulls).map(|p| (p.x, p.y)).collect();
         for i in &mut self.items {
             i.cold = (i.cold - dt).max(0.0);
+            let pull = magnets.iter().map(|m| (m.0 - i.x, m.1 - i.y)).find(|d| d.0.hypot(d.1) < 28.0);
+            let v = match (pull, map.belt(i.x, i.y)) {
+                (Some((dx, dy)), _) => {
+                    let d = dx.hypot(dy).max(0.5);
+                    (dx / d * 55.0, dy / d * 55.0)
+                }
+                (_, Some(b)) => b.v,
+                _ => continue,
+            };
+            i.x = (i.x + v.0 * dt).clamp(3.0, W - 3.0);
+            i.y = (i.y + v.1 * dt).clamp(6.0, H - 3.0);
         }
         let mut news = None;
         let double = if self.has(Event::Double) { 2 } else { 1 };
         let sleigh = self.sleigh;
-        for p in self.players.iter_mut().filter(|p| p.online && p.stun <= 0.0) {
+        for p in self.players.iter_mut().filter(|p| p.online && !p.helpless()) {
             let reach = if p.has(Upgrade::Magnet) { 4.0 } else { 0.0 };
             self.items.retain(|i| {
                 let close = (i.x - p.x).abs() < 3.0 + reach && (i.y - p.y).abs() < 4.0 + reach;
@@ -809,10 +915,10 @@ impl Game {
             let home = (p.x - sleigh.0).abs() < 8.5 && (p.y - sleigh.1).abs() < 5.5;
             if home && !p.carry.is_empty() {
                 p.tally.parcels += p.carry.len() as u16;
-                p.cheered = p.carry.drain(..).sum::<u8>() * double;
+                p.cheered = p.carry.drain(..).map(u16::from).sum::<u16>() * double;
                 p.cheer = 1.2;
-                p.score += u16::from(p.cheered);
-                p.tally.points += u16::from(p.cheered);
+                p.score += p.cheered;
+                p.tally.points += p.cheered;
                 if p.cheered >= 3 {
                     news = Some(format!("{} fikk {} poeng!", p.name, p.cheered));
                 }
@@ -839,6 +945,7 @@ impl Game {
 
     /// Snowballs, bombs, deer and the sleigh.
     fn fly(&mut self, dt: f32) {
+        let map = self.map();
         let mut balls = std::mem::take(&mut self.snowballs);
         balls.retain_mut(|b| {
             b.x += b.v.0 * dt;
@@ -850,9 +957,11 @@ impl Game {
                 .position(|p| p.id != b.by && p.online && (p.x - b.x).abs() < 3.5 && (p.y - b.y).abs() < 4.5);
             if let Some(i) = struck {
                 let by = self.players.iter().position(|p| p.id == b.by);
-                self.hit(i, by, (b.v.0 * 0.5, b.v.1 * 0.5), "traff");
+                if self.hit(i, by, (b.v.0 * 0.5, b.v.1 * 0.5), "frøs") {
+                    self.players[i].frozen = 1.8;
+                }
             }
-            struck.is_none() && b.left > 0.0 && !in_tree(b.x, b.y)
+            struck.is_none() && b.left > 0.0 && !map.solid(b.x, b.y)
         });
         self.snowballs = balls;
 
@@ -891,53 +1000,144 @@ impl Game {
     }
 
     fn open_boxes(&mut self, dt: f32) {
-        self.box_in -= dt;
-        if self.box_in <= 0.0 && self.boxes.len() < KAOS[usize::from(self.rules.kaos)].2 {
-            self.box_in = 3.0;
+        if let Some((_, _, left)) = &mut self.shout {
+            *left -= dt;
+            if *left <= 0.0 {
+                self.shout = None;
+            }
+        }
+        // The next one only starts coming once there is room for it.
+        if self.boxes.len() < KAOS[usize::from(self.rules.kaos)].2 {
+            self.box_in -= dt;
+        }
+        if self.box_in <= 0.0 {
+            self.box_in = 10.0;
             self.boxes.extend(self.free_spot());
         }
         for i in 0..self.players.len() {
             let p = &self.players[i];
             let touches = |b: &(f32, f32)| (b.0 - p.x).abs() < 3.5 && (b.1 - p.y).abs() < 4.5;
-            if !p.online || p.stun > 0.0 || p.power.is_some() {
+            if !p.online || p.helpless() || p.power.is_some() {
                 continue;
             }
             let Some(b) = self.boxes.iter().position(touches) else { continue };
             self.boxes.swap_remove(b);
-            let all = [Power::Rocket, Power::Star, Power::Snow, Power::Glogg, Power::Swap];
-            self.give(i, all[fastrand::usize(..all.len())]);
+            self.give(i, POWERS[fastrand::usize(..POWERS.len())]);
         }
     }
 
     fn give(&mut self, i: usize, power: Power) {
-        let name = self.players[i].name.clone();
+        let (name, id) = (self.players[i].name.clone(), self.players[i].id);
+        let mut others: Vec<_> = (0..self.players.len()).filter(|j| *j != i && self.players[*j].online).collect();
         let (secs, news) = match power {
-            Power::Rocket => (6.0, format!("{name} fikk rakett!")),
-            Power::Star => (6.0, format!("{name} fikk stjerne! Løp!")),
-            Power::Snow => (15.0, format!("{name} fikk snøballer!")),
-            Power::Glogg => {
-                for (j, p) in self.players.iter_mut().enumerate() {
-                    if i != j {
-                        p.drunk = 4.0;
-                    }
+            Power::Rocket => (7.0, "fikk rakett!"),
+            Power::Star => (7.0, "fikk stjerne! Løp!"),
+            Power::Snow => (15.0, "fikk snøballer som fryser folk!"),
+            Power::Giant => (9.0, "ble en kjempe!"),
+            Power::Magnet => (9.0, "fikk magnet!"),
+            Power::Freeze => {
+                for j in others {
+                    self.freeze(j, 3.0);
                 }
-                (0.0, format!("{name} skjenket alle andre gløgg!"))
+                (0.0, "frøs alle andre til is!")
             }
             Power::Swap => {
-                let others: Vec<_> = (0..self.players.len()).filter(|j| *j != i && self.players[*j].online).collect();
-                let Some(j) = fastrand::choice(others) else { return };
-                let (a, b) = (&self.players[i], &self.players[j]);
-                let (a, b, news) = ((a.x, a.y), (b.x, b.y), format!("{name} byttet plass med {}!", b.name));
-                (self.players[i].x, self.players[i].y) = b;
-                (self.players[j].x, self.players[j].y) = a;
-                (0.0, news)
+                others.push(i);
+                let spots: Vec<_> = others.iter().map(|j| (self.players[*j].x, self.players[*j].y)).collect();
+                // Everyone moves one step round a random ring, so nobody stays.
+                let mut ring: Vec<_> = (0..others.len()).collect();
+                fastrand::shuffle(&mut ring);
+                for (n, from) in ring.iter().enumerate() {
+                    let p = &mut self.players[others[*from]];
+                    (p.x, p.y) = spots[ring[(n + 1) % ring.len()]];
+                    p.warp = 0.4;
+                }
+                (0.0, "byttet plass på alle!")
+            }
+            Power::Rob => {
+                for j in others {
+                    let room = 12usize.saturating_sub(self.players[i].carry.len());
+                    let carry = &mut self.players[j].carry;
+                    let loot = carry.split_off(carry.len().saturating_sub(room));
+                    self.players[i].carry.extend(loot);
+                }
+                (0.0, "ranet alle pakkene!")
+            }
+            Power::Thunder => {
+                others.sort_by_key(|j| std::cmp::Reverse(self.players[*j].score));
+                for j in others.into_iter().take(3) {
+                    let (x, y) = (self.players[j].x, self.players[j].y);
+                    self.bolts.push((x, y, 0.6));
+                    self.booms.push((x, y, 0.5));
+                    self.hit(j, Some(i), (0.0, 0.0), "lynte ned");
+                }
+                (0.0, "kalte på torden!")
             }
         };
         if secs > 0.0 {
             let p = &mut self.players[i];
             (p.power, p.power_left, p.ammo) = (Some(power), secs, 5);
         }
-        self.say(news);
+        self.shout = Some((power, id, 2.0));
+        self.say(format!("{name} {news}"));
+    }
+
+    /// Giant snowballs and icicles, more of them each round.
+    fn roll(&mut self, dt: f32) {
+        let map = self.map();
+        let pace = 1.0 + 0.15 * f32::from(self.round.saturating_sub(1)) + 0.2 * f32::from(self.rules.kaos);
+        self.roll_in -= dt * pace;
+        if map.rolls > 0.0 && self.roll_in <= 0.0 {
+            self.roll_in = map.rolls;
+            let side = if fastrand::bool() { 1.0 } else { -1.0 };
+            let (from, speed, drift) = (1.0 - 2.0 * f32::from(u8::from(side > 0.0)), 30.0, rnd(-5.0, 5.0));
+            self.rollers.push(if fastrand::bool() {
+                let x = W / 2.0 + from * (W / 2.0 + 8.0);
+                Roller { x, y: rnd(12.0, H - 12.0), v: (side * speed, drift), left: (W + 16.0) / speed }
+            } else {
+                let y = H / 2.0 + from * (H / 2.0 + 8.0);
+                Roller { x: rnd(15.0, W - 15.0), y, v: (drift, side * speed), left: (H + 16.0) / speed }
+            });
+        }
+        self.rollers.retain_mut(|b| {
+            (b.x, b.y) = (b.x + b.v.0 * dt, b.y + b.v.1 * dt);
+            b.left -= dt;
+            b.left > 0.0
+        });
+        for n in 0..self.rollers.len() {
+            let (at, v) = ((self.rollers[n].x, self.rollers[n].y), self.rollers[n].v);
+            for i in 0..self.players.len() {
+                let p = &self.players[i];
+                if (p.x - at.0).hypot(p.y - at.1) < 7.0 {
+                    self.hit(i, None, (v.0 * 1.8, v.1 * 1.8), "rullet ned av en kjempesnøball");
+                }
+            }
+        }
+
+        self.icicle_in -= dt * pace;
+        if map.icicles > 0.0 && self.icicle_in <= 0.0 {
+            self.icicle_in = map.icicles;
+            let online: Vec<_> = self.players.iter().filter(|p| p.online).collect();
+            // Aimed where somebody is now, so standing still is a bad idea.
+            if let Some(p) = fastrand::choice(online) {
+                self.icicles.push((p.x + rnd(-4.0, 4.0), p.y + rnd(-3.0, 3.0), 1.4));
+            }
+        }
+        for b in self.icicles.iter_mut().chain(&mut self.shards).chain(&mut self.bolts) {
+            b.2 -= dt;
+        }
+        self.shards.retain(|b| b.2 > 0.0);
+        self.bolts.retain(|b| b.2 > 0.0);
+        while let Some(n) = self.icicles.iter().position(|b| b.2 <= 0.0) {
+            let (x, y, _) = self.icicles.swap_remove(n);
+            self.shards.push((x, y, 0.4));
+            for i in 0..self.players.len() {
+                let p = &self.players[i];
+                if ((p.x - x) / 5.0).hypot((p.y - y) / 5.0) < 1.0 {
+                    self.freeze(i, 2.0);
+                }
+            }
+        }
     }
 
     fn start_event(&mut self) {
@@ -1088,20 +1288,20 @@ mod tests {
 
     #[test]
     fn a_full_match_of_bots_reaches_the_podium() {
-        let rules = Rules { rounds: 4, secs: 60, kaos: 2, pause: 20, upgrades: true };
+        let rules = Rules { rounds: 6, secs: 60, kaos: 2, pause: 20, upgrades: true };
         let mut g = Game { rules, ..Game::default() };
         for _ in 0..20 {
             g.add_bot();
         }
         assert_eq!(g.players.len(), MAX_PLAYERS);
         g.start();
-        for _ in 0..(30 * 330) {
+        for _ in 0..(30 * 510) {
             g.step(DT);
             assert!(g.players.iter().all(|p| p.x.is_finite() && p.y.is_finite()));
         }
         assert_eq!(g.phase, Phase::Podium);
         assert!(g.ranking()[0].score > 10);
-        assert!(g.players.iter().all(|p| p.upgrades.len() == 3 && p.total.points == p.score));
+        assert!(g.players.iter().all(|p| p.upgrades.len() == 5 && p.total.points == p.score));
     }
 
     #[test]
@@ -1160,13 +1360,89 @@ mod tests {
     #[test]
     fn chimneys_move_you_once() {
         let mut g = playing(&["A"]);
-        (g.players[0].x, g.players[0].y) = CHIMNEYS[0];
+        (g.players[0].x, g.players[0].y) = LEVELS[0].chimneys[0];
         g.step(DT);
         let at = (g.players[0].x, g.players[0].y);
-        assert!(at != CHIMNEYS[0] && CHIMNEYS.contains(&at));
+        let all = LEVELS[0].chimneys;
+        assert!(at != all[0] && all.contains(&at));
         for _ in 0..60 {
             g.step(DT);
         }
         assert_eq!((g.players[0].x, g.players[0].y), at);
+    }
+
+    #[test]
+    fn every_round_has_a_new_level() {
+        let mut g = playing(&["A"]);
+        let mut seen = vec![g.level];
+        for _ in 0..4 {
+            g.end_round();
+            g.start();
+            assert!(!seen.contains(&g.level));
+            seen.push(g.level);
+        }
+        assert_eq!(seen[0], 0);
+    }
+
+    #[test]
+    fn ice_holds_until_a_dash_breaks_it() {
+        let mut g = playing(&["A", "B"]);
+        (g.players[0].x, g.players[0].y) = (60.0, 42.0);
+        (g.players[1].x, g.players[1].y) = (66.0, 42.0);
+        g.give(0, Power::Freeze);
+        g.turn(1, 1, 0);
+        for _ in 0..15 {
+            g.step(DT);
+        }
+        assert_eq!(g.players[0].frozen, 0.0);
+        assert!(g.players[1].frozen > 2.0 && (g.players[1].x - 66.0).abs() < 0.1);
+        g.turn(0, 1, 0);
+        g.dash(0);
+        for _ in 0..6 {
+            g.step(DT);
+        }
+        assert_eq!(g.players[1].frozen, 0.0);
+        assert_eq!(g.players[0].tally.bumps, 1);
+    }
+
+    #[test]
+    fn robbing_takes_everything_and_delivers_it() {
+        let mut g = playing(&["A", "B", "C"]);
+        for p in &mut g.players[1..] {
+            (p.x, p.y, p.carry) = (20.0, 20.0, vec![5, 5, 5]);
+        }
+        g.give(0, Power::Rob);
+        assert_eq!(g.players[0].carry.len(), 6);
+        assert!(g.players[1].carry.is_empty());
+        (g.players[0].x, g.players[0].y) = SLEIGH;
+        g.step(DT);
+        assert_eq!(g.players[0].score, 30);
+    }
+
+    #[test]
+    fn swapping_moves_everyone() {
+        let mut g = playing(&["A", "B", "C"]);
+        let spot = |g: &Game| g.players.iter().map(|p| (p.x, p.y)).collect::<Vec<_>>();
+        let old = spot(&g);
+        g.give(0, Power::Swap);
+        let new = spot(&g);
+        assert!(old.iter().zip(&new).all(|(a, b)| a != b));
+        assert!(old.iter().all(|a| new.contains(a)));
+    }
+
+    #[test]
+    fn holes_freeze_and_snowballs_flatten() {
+        let mut g = playing(&["A"]);
+        g.level = 1;
+        (g.players[0].x, g.players[0].y) = LEVELS[1].holes[0];
+        g.players[0].carry = vec![1];
+        g.step(DT);
+        assert!(g.players[0].frozen > 1.0 && g.players[0].carry.is_empty());
+
+        let mut g = playing(&["A"]);
+        let (x, y) = (g.players[0].x, g.players[0].y);
+        g.rollers.push(Roller { x, y, v: (30.0, 0.0), left: 1.0 });
+        g.step(DT);
+        assert!(g.players[0].stun > 0.0);
     }
 }

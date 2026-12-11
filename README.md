@@ -5,11 +5,19 @@ them to the sleigh, and knock them out of everyone else's hands.
 
 ## Install
 
+macOS or Linux:
+
 ```sh
 curl -fsSL https://pakkekaos.lhagfoss.com/install | bash
 ```
 
-macOS (Apple Silicon and Intel) and Linux (x86_64).
+Windows, in PowerShell:
+
+```powershell
+irm https://pakkekaos.lhagfoss.com/install.ps1 | iex
+```
+
+If Windows asks about the network when you host, allow it, or nobody can join.
 
 ## Play
 
@@ -23,15 +31,16 @@ To host and play on one computer, host in one terminal and join from another.
 | Key | Does |
 | --- | --- |
 | WASD or arrows | Run |
-| Space | Dash, or throw a snowball |
+| Space | Dash, or throw a snowball. Dash into frozen friends to free them |
 | 1, 2, 3 | Pick an upgrade between rounds |
 | M | Mute |
 | Esc twice | Leave |
 
 On the big screen, Enter starts, B adds a bot, and the arrows change the settings.
 
-Everyone needs the same version and the same network. Use Ghostty, iTerm2 or
-kitty for the smoothest controls; Apple Terminal works too.
+Everyone needs the same version (`pakkekaos --update`) and the same network.
+Use Ghostty, iTerm2 or kitty on a Mac, kitty or foot on Linux, and Windows
+Terminal on Windows for the smoothest controls; Apple Terminal works too.
 
 ## Develop
 
