@@ -82,15 +82,18 @@ pub fn draw(f: &mut Frame, area: Rect, game: &Game, me: Option<u8>) {
 
     let room = area.height;
     let spare = usize::from(room).saturating_sub(end.len() + 1);
-    let mut lines = vec![
-        Line::from(format!("{:>4} {:<11}{:>6}{:>6}{:>8}{:>6}", "", "", "Runde", "Sum", "Pakker", "Dunk"))
-            .fg(color(GREY)),
-    ];
+    let mut lines = vec![];
+    if spare > 0 {
+        lines.push(
+            Line::from(format!("{:>4} {:<11}{:>6}{:>6}{:>8}{:>6}", "", "", "Runde", "Sum", "Pakker", "Dunk"))
+                .fg(color(GREY)),
+        );
+    }
     let ranking = game.ranking();
     // Short screens show the top, and always yourself.
     let place = ranking.iter().position(|p| me == Some(p.id)).unwrap_or(0);
     let top = if place < spare { spare } else { spare.saturating_sub(1) };
-    for (i, p) in ranking.into_iter().enumerate().filter(|(i, _)| *i < top || *i == place) {
+    for (i, p) in ranking.into_iter().enumerate().filter(|(i, _)| spare > 0 && (*i < top || *i == place)) {
         let mine = me == Some(p.id);
         let t = p.tally;
         let points = format!("+{}", t.points);

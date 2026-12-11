@@ -85,6 +85,18 @@ impl Canvas {
         }
     }
 
+    /// Like `each`, for only the pixels at most (`rx`, `ry`) from (x, y).
+    pub fn near(&mut self, (x, y): (f32, f32), (rx, ry): (f32, f32), f: impl Fn(f32, f32, Rgb) -> Rgb) {
+        let ((x0, y0), (x1, y1)) = (self.at(x - rx, y - ry), self.at(x + rx, y + ry));
+        for py in y0.max(0)..=y1.min(self.h - 1) {
+            for px in x0.max(0)..=x1.min(self.w - 1) {
+                let (wx, wy) = ((px - self.off.0) as f32 / self.scale, (py - self.off.1) as f32 / self.scale);
+                let p = &mut self.px[(py * self.w + px) as usize];
+                *p = f(wx, wy, *p);
+            }
+        }
+    }
+
     /// A rectangle in world pixels.
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, c: Rgb) {
         let ((x0, y0), (x1, y1)) = (self.at(x, y), self.at(x + w, y + h));
@@ -141,7 +153,9 @@ impl Canvas {
 
     /// A ring in world pixels, squashed a little like everything seen from above.
     pub fn ring(&mut self, x: f32, y: f32, radius: f32, thick: f32, c: Rgb) {
-        self.each(|px, py, g| if (radius - thick..radius).contains(&(px - x).hypot((py - y) * 1.1)) { c } else { g });
+        self.near((x, y), (radius + 1.0, radius + 1.0), |px, py, g| {
+            if (radius - thick..radius).contains(&(px - x).hypot((py - y) * 1.1)) { c } else { g }
+        });
     }
 
     pub fn paint(&self, buf: &mut Buffer) {

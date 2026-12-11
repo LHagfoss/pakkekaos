@@ -1,6 +1,6 @@
 //! Chiptune sounds, synthesized at startup and played by the system's player.
 
-use std::{collections::HashMap, f32::consts::TAU, fs, path::PathBuf};
+use std::{collections::HashMap, f32::consts::TAU, fs, path::PathBuf, sync::Arc};
 
 use self::player::Player;
 use crate::game::{Game, Phase};
@@ -32,7 +32,7 @@ pub struct Sound {
     player: Player,
     /// The music now playing.
     music: Option<Fx>,
-    last: Option<Game>,
+    last: Option<Arc<Game>>,
 }
 
 impl Sound {
@@ -57,7 +57,7 @@ impl Sound {
     }
 
     /// Plays what changed since the last call. Players hear only themselves; the big screen hears all.
-    pub fn hear(&mut self, game: Option<Game>, me: Option<u8>) {
+    pub fn hear(&mut self, game: Option<Arc<Game>>, me: Option<u8>) {
         let Some(new) = game else {
             self.last = None;
             self.keep_music(None);
@@ -68,7 +68,7 @@ impl Sound {
                 self.player.play(file);
             }
         }
-        let on = me.is_none() && new.phase == Phase::Play && !self.muted;
+        let on = me.is_none() && new.phase == Phase::Play && !new.still() && !self.muted;
         self.keep_music(on.then_some(if new.left < 20.0 { Fx::Fast } else { Fx::Music }));
         self.last = Some(new);
     }
@@ -258,6 +258,10 @@ fn changes(old: &Game, new: &Game, me: Option<u8>) -> Vec<Fx> {
         if gold(new) > gold(old) && new.phase == Phase::Play {
             out.push(Fx::Gold);
         }
+    }
+    let holder = |g: &Game| g.potato.map(|b| b.0);
+    if holder(new).is_some_and(|id| host || me == Some(id)) && holder(new) != holder(old) {
+        out.push(Fx::Beep);
     }
     for p in new.players.iter().filter(|p| host || me == Some(p.id)) {
         let Some(o) = old.players.iter().find(|o| o.id == p.id) else { continue };

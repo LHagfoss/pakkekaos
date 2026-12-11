@@ -103,6 +103,8 @@ fn event_name(e: Event) -> (&'static str, Rgb, &'static str) {
         Event::Runaway => ("SLEDEN STIKKER!", [255, 120, 90], "Ta den igjen for å levere"),
         Event::Deer => ("REINSDYR!", [215, 160, 100], "Kom deg unna flokken"),
         Event::Bombs => ("JULEBOMBER!", [255, 110, 60], "Ikke stå stille"),
+        Event::Potato => ("BOMBESISTEN!", [255, 80, 60], "Løp på noen for å gi bort bomba"),
+        Event::Stop => ("STÅ STILLE!", RED, "Den som rører seg, fryser"),
     }
 }
 
@@ -137,7 +139,9 @@ pub fn draw(f: &mut Frame, game: &Game, me: Option<u8>, host: Option<HostInfo>, 
     let [field, side] =
         Layout::horizontal([Constraint::Fill(1), Constraint::Length(if wide { 32 } else { 0 })]).areas(body);
 
-    header(f, head, game, me);
+    let narrow_host = host.as_ref().filter(|_| !wide && game.phase == Phase::Lobby);
+    let join = narrow_host.map(|h| format!("IP {}   Passord: {}", h.ip, h.password));
+    header(f, head, game, me, join);
     let accent = game.events.last().map_or([90, 115, 140], |e| event_name(e.0).1);
     let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(color(accent)));
     let inner = block.inner(field);
@@ -150,11 +154,7 @@ pub fn draw(f: &mut Frame, game: &Game, me: Option<u8>, host: Option<HostInfo>, 
     } else if let (true, Some(h)) = (game.adjustable() && hint.is_empty(), host) {
         // No room for the panel, so one setting at a time.
         let (name, value) = &settings(game)[h.at];
-        let start = if game.phase == Phase::Lobby {
-            format!("IP {}  Passord: {}  B: bot", h.ip, h.password)
-        } else {
-            "Enter: neste runde".into()
-        };
+        let start = if game.phase == Phase::Lobby { "Enter: start   B: bot" } else { "Enter: neste runde" };
         let text = format!("{start}   ▲▼ {name}: ◀ {value} ▶");
         f.render_widget(Line::from(text).centered().fg(color(GOLD)), foot);
         return;
@@ -170,6 +170,8 @@ pub fn draw(f: &mut Frame, game: &Game, me: Option<u8>, host: Option<HostInfo>, 
         }
         let text = format!("Hold piler/WASD: løp   Mellomrom: stup   M: lyd   {start}");
         f.render_widget(Line::from(text).centered().fg(color([150, 170, 190])), foot);
+    } else if game.phase == Phase::Podium && me.is_none() {
+        f.render_widget(Line::from("Enter: ny kamp   Esc: ut").centered().fg(color([150, 170, 190])), foot);
     } else if !game.news.is_empty() && wide {
         f.render_widget(Line::from(game.news.as_str()).centered().bold().fg(color(WHITE)), foot);
     } else {
@@ -179,11 +181,16 @@ pub fn draw(f: &mut Frame, game: &Game, me: Option<u8>, host: Option<HostInfo>, 
     }
 }
 
-fn header(f: &mut Frame, area: Rect, game: &Game, me: Option<u8>) {
+fn header(f: &mut Frame, area: Rect, game: &Game, me: Option<u8>, join: Option<String>) {
     let left = Line::from(Span::from(" PAKKEKAOS").bold().fg(color(RED)));
     f.render_widget(left, area);
     let mut spans: Vec<Span> = vec![];
-    if let Some(p) = game.players.iter().find(|p| me == Some(p.id))
+    spans.extend(join.map(|text| Span::from(text).bold().fg(color(GOLD))));
+    let mine = game.potato.filter(|b| me == Some(b.0));
+    if let Some((_, left, _)) = mine {
+        let text = format!("DU HAR BOMBA! Gi den til noen! {}s", left.ceil());
+        spans.push(Span::from(text).bold().fg(color(RED)));
+    } else if let Some(p) = game.players.iter().find(|p| me == Some(p.id))
         && let Some(w) = p.power
     {
         spans.push(
@@ -201,7 +208,10 @@ fn header(f: &mut Frame, area: Rect, game: &Game, me: Option<u8>) {
     f.render_widget(Line::from(spans).centered(), area);
     let rounds = game.rules.rounds;
     let right = match game.phase {
-        Phase::Lobby => format!("{} spillere ", game.players.len()),
+        Phase::Lobby => {
+            let n = game.players.len();
+            format!("{n} {} ", if n == 1 { "spiller" } else { "spillere" })
+        }
         Phase::Podium => "Ferdig! ".into(),
         Phase::Countdown => format!("Runde {}/{rounds}   Klar? ", game.round),
         _ => format!("Runde {}/{rounds}   {:>2}s ", game.round, game.left.ceil()),
@@ -240,6 +250,8 @@ fn panel(f: &mut Frame, area: Rect, game: &Game, me: Option<u8>, host: Option<Ho
             Line::default(),
             row("Passord", h.password),
             row("IP", h.ip),
+            Line::default(),
+            Line::from("  Spille? Åpne et vindu til.").fg(color([150, 170, 190])),
             Line::default(),
         ]);
     }
@@ -339,13 +351,31 @@ fn arena(f: &mut Frame, area: Rect, game: &Game, me: Option<u8>, time: f32) {
     for (x, y, left) in &game.icicles {
         // The shadow grows until it lands.
         let size = 5.0 * (1.2 - left * 0.6);
-        c.each(|px, py, g| if (px - x).hypot((py - y) * 1.4) < size { mix(g, [6, 10, 20], 0.65) } else { g });
+        c.near(
+            (*x, *y),
+            (7.0, 7.0),
+            |px, py, g| if (px - x).hypot((py - y) * 1.4) < size { mix(g, [6, 10, 20], 0.65) } else { g },
+        );
         c.ring(*x, *y, 5.5, 0.7, [120, 200, 240]);
     }
     let mut crew: Vec<_> = game.players.iter().filter(|p| p.online).collect();
     crew.sort_by(|a, b| a.y.total_cmp(&b.y));
     for p in &crew {
         nisse(&mut c, p, time, ground);
+        // What they carry, then the crown, then the bomb.
+        let mut top = p.y - 4.0 - p.carry.len() as f32 * 1.5 - if p.power == Some(Power::Giant) { 8.0 } else { 0.0 };
+        if game.king == Some(p.id) {
+            c.rect(p.x - 2.5, top - 0.5, 5.0, 1.5, GOLD);
+            for n in [-2.5, -0.5, 1.5] {
+                c.rect(p.x + n, top - 2.0, 1.0, 1.5, GOLD);
+            }
+            top -= 2.5;
+        }
+        if let Some((_, left, _)) = game.potato.filter(|b| b.0 == p.id) {
+            let hot = (time * if left < 3.0 { 12.0 } else { 5.0 }) as i32 % 2 == 0;
+            c.ring(p.x, p.y, 8.0, 1.0, if hot { [255, 90, 60] } else { [130, 45, 40] });
+            c.sprite(p.x, top - 2.0, &BOMB, |k| if k == b'K' && hot { Some(RED) } else { paint(k) });
+        }
     }
     for b in &game.snowballs {
         c.rect(b.x - 1.0, b.y - 1.0, 2.0, 2.0, WHITE);
@@ -385,11 +415,10 @@ fn arena(f: &mut Frame, area: Rect, game: &Game, me: Option<u8>, time: f32) {
     }
     for (x, y, left) in &game.bolts {
         if (left * 14.0) as i32 % 2 == 0 {
-            let mut at = y + 2.0;
-            while at > y - 90.0 {
+            for n in 0..46 {
+                let at = y + 2.0 - n as f32 * 2.0;
                 let side = (hash(at as i32, *x as i32) % 7) as f32 - 3.0;
                 c.rect(x + side - 1.0, at, 2.5, 3.0, if side > 0.0 { GOLD } else { WHITE });
-                at -= 2.0;
             }
         }
     }
@@ -412,7 +441,13 @@ fn arena(f: &mut Frame, area: Rect, game: &Game, me: Option<u8>, time: f32) {
     let (high, big) = if me.is_some() { (4.0 * u, 1.0 * u) } else { (7.0 * u, 1.6 * u) };
     let mid = c.w as f32 / 2.0;
     let newest = game.events.last().filter(|e| e.1 > 7.5).map(|e| event_name(e.0));
+    let stop = if game.still() {
+        Some("STÅ STILLE!".to_string())
+    } else {
+        game.stop_warning().map(|s| format!("STOPP OM {}", s.ceil()))
+    };
     let news = game.shout.map(|s| (power_name(s.0).0, GOLD)).or(newest.map(|e| (e.0, e.1)));
+    let news = stop.as_deref().map(|s| (s, RED)).or(news);
     if game.phase == Phase::Countdown && game.left > 3.0 {
         let size = (c.w as f32 / (map.name.len() as f32 * 4.0 + 4.0)).min(2.0 * u);
         c.text(mid, if me.is_some() { 5.0 * u } else { 9.0 * u }, size, map.name, WHITE);
@@ -443,7 +478,11 @@ fn arena(f: &mut Frame, area: Rect, game: &Game, me: Option<u8>, time: f32) {
         return;
     }
     let by = game.shout.and_then(|(w, id, _)| Some((w, game.players.iter().find(|p| p.id == id)?)));
+    if game.phase == Phase::Lobby {
+        c.label(f.buffer_mut(), (mid as i32, 3), " Plukk pakker, lever i sleden, stup i folk! ", GOLD);
+    }
     let what = match (by, newest) {
+        _ if stop.is_some() => Some((format!(" {} ", event_name(Event::Stop).2), WHITE)),
         // Powers that last explain themselves to whoever has them.
         (Some((w, p)), _) if p.power == Some(w) => Some((format!(" {} ", p.name), tint(p))),
         (Some((w, p)), _) => Some((format!(" {} {} ", p.name, power_name(w).1), tint(p))),
@@ -459,12 +498,17 @@ fn arena(f: &mut Frame, area: Rect, game: &Game, me: Option<u8>, time: f32) {
             continue;
         }
         let tall = if p.power == Some(Power::Giant) { 8.0 } else { 0.0 };
-        let top = p.y - 4.6 - tall - p.carry.len() as f32 * 1.5;
+        let bomb = game.potato.filter(|b| b.0 == p.id);
+        let hat = if game.king == Some(p.id) { 2.5 } else { 0.0 } + if bomb.is_some() { 5.0 } else { 0.0 };
+        let top = p.y - 4.6 - tall - hat - p.carry.len() as f32 * 1.5;
         if p.cheer > 0.0 {
             let at = c.at(p.x, top - 2.0 - (1.2 - p.cheer) * 3.0);
             c.label(f.buffer_mut(), at, &format!("+{}", p.cheered), GOLD);
         }
         let mut name = if me == Some(p.id) { format!("▼{}▼", p.name) } else { p.name.clone() };
+        if let Some((_, left, _)) = bomb {
+            name += &format!(" BOMBE {}", left.ceil());
+        }
         if p.drunk > 0.0 {
             name += " ?!";
         }
@@ -611,7 +655,7 @@ fn roller(c: &mut Canvas, (x, y): (f32, f32), v: (f32, f32), time: f32) {
     let roll = time * 30.0;
     let d = v.0.hypot(v.1).max(1.0);
     let way = (v.0 / d, v.1 / d);
-    c.each(|px, py, g| {
+    c.near((x, y), (8.0, 11.0), |px, py, g| {
         let (dx, dy) = (px - x, py - y);
         let far = dx.hypot(dy) / R;
         if far >= 1.0 {
@@ -695,7 +739,7 @@ fn nisse(c: &mut Canvas, p: &Player, time: f32, ground: Rgb) {
     if p.frozen > 0.0 {
         // About to thaw.
         let shake = if p.frozen < 0.5 && (time * 20.0) as i32 % 2 == 0 { 0.5 } else { 0.0 };
-        c.each(|x, y, g| {
+        c.near((p.x, p.y), (6.0, 6.0), |x, y, g| {
             let (dx, dy) = ((x - p.x - shake).abs(), (y - p.y).abs());
             if dx > 3.6 || dy > 4.4 {
                 g

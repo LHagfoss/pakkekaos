@@ -18,6 +18,8 @@ use crate::{
 };
 
 const MAX_CONNECTIONS: usize = 40;
+/// Messages a second from one player; more means something is wrong with their end.
+const MAX_MESSAGES: u32 = 200;
 type Frame = Arc<Vec<u8>>;
 
 pub struct Server {
@@ -104,7 +106,8 @@ impl Server {
 
     fn play(&self, stream: &TcpStream, id: u8, serial: usize, local: bool) -> io::Result<()> {
         proto::send(stream, &ServerMsg::Welcome(id))?;
-        stream.set_read_timeout(None)?;
+        // They say something every second, so silence means they are gone.
+        stream.set_read_timeout(Some(Duration::from_secs(8)))?;
         // A slow client misses frames instead of holding up the game.
         let (tx, rx) = sync_channel::<Frame>(3);
         let mut out = stream.try_clone()?;
@@ -117,8 +120,17 @@ impl Server {
             let _ = out.shutdown(Shutdown::Both);
         });
         self.clients().push((serial, tx));
+        let (mut since, mut count) = (Instant::now(), 0);
         loop {
-            match proto::recv(stream, 1024)? {
+            let msg = proto::recv(stream, 1024)?;
+            if since.elapsed() >= Duration::from_secs(1) {
+                (since, count) = (Instant::now(), 0);
+            }
+            count += 1;
+            if count > MAX_MESSAGES {
+                return Ok(());
+            }
+            match msg {
                 ClientMsg::Turn(x, y) => self.game().turn(id, x, y),
                 ClientMsg::Dash => self.game().dash(id),
                 ClientMsg::Pick(n) => self.game().pick(id, n),

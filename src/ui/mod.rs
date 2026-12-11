@@ -9,7 +9,11 @@ mod sound;
 use std::{
     io,
     net::{IpAddr, Ipv4Addr},
-    sync::Arc,
+    sync::{
+        Arc,
+        mpsc::{Receiver, TryRecvError, channel},
+    },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -32,7 +36,7 @@ use ratatui::{
 use self::{arena::HostInfo, canvas::color, keys::Pad, sound::Sound};
 use crate::{
     client::{Client, Finder},
-    game::Phase,
+    game::{Game, Phase},
     proto::ClientMsg,
     server::Server,
 };
@@ -50,6 +54,12 @@ enum Screen {
         fields: Vec<(&'static str, String)>,
         at: usize,
     },
+    /// Joining, with what was typed.
+    Connect {
+        ip: IpAddr,
+        typed: (String, String),
+        done: Receiver<Result<Client, String>>,
+    },
     Play(Client, Pad),
     /// The game, and the setting the host is on.
     Host(Arc<Server>, usize),
@@ -66,7 +76,11 @@ struct App {
     screen: Screen,
     error: String,
     started: Instant,
-    /// When Esc was pressed in a game; a second press leaves.
+    /// The game as of this frame.
+    game: Option<Arc<Game>>,
+    /// When M was pressed.
+    hushed: Option<Instant>,
+    /// When Esc was pressed in a game; Enter then leaves.
     leaving: Option<Instant>,
     quit: bool,
     sound: Sound,
@@ -84,6 +98,8 @@ pub fn run(terminal: &mut DefaultTerminal) -> io::Result<()> {
         screen: Screen::Menu { at: 0 },
         error: String::new(),
         started: Instant::now(),
+        game: None,
+        hushed: None,
         leaving: None,
         quit: false,
         sound: Sound::new(),
@@ -92,13 +108,12 @@ pub fn run(terminal: &mut DefaultTerminal) -> io::Result<()> {
         #[cfg(windows)]
         down: vec![],
     };
-    let mut grabbed = false;
+    let mut grabbed = None;
     while !app.quit {
-        app.check_connection();
+        app.look();
         let playing = matches!(app.screen, Screen::Play(..));
-        if playing != grabbed && !cfg!(windows) {
-            grabbed = playing;
-            grab_keys(playing && app.releases)?;
+        if playing != grabbed.is_some() && app.releases && !cfg!(windows) {
+            grabbed = if playing { Some(Grab::start()?) } else { None };
         }
         app.steer();
         app.hear();
@@ -122,26 +137,46 @@ pub fn run(terminal: &mut DefaultTerminal) -> io::Result<()> {
             }
         }
     }
-    if grabbed {
-        grab_keys(false)?;
-    }
     Ok(())
 }
 
 /// Asks for key releases, only during a game: the mode changes how typed text arrives.
-fn grab_keys(on: bool) -> io::Result<()> {
-    use KeyboardEnhancementFlags as Flags;
-    if on {
+/// Dropping it goes back, even after an error.
+struct Grab;
+
+impl Grab {
+    fn start() -> io::Result<Self> {
+        use KeyboardEnhancementFlags as Flags;
         let flags =
             Flags::DISAMBIGUATE_ESCAPE_CODES | Flags::REPORT_EVENT_TYPES | Flags::REPORT_ALL_KEYS_AS_ESCAPE_CODES;
-        execute!(io::stdout(), PushKeyboardEnhancementFlags(flags), EnableFocusChange)
-    } else {
-        execute!(io::stdout(), PopKeyboardEnhancementFlags, DisableFocusChange)
+        execute!(io::stdout(), PushKeyboardEnhancementFlags(flags), EnableFocusChange)?;
+        Ok(Self)
     }
 }
 
-fn join_form(ip: IpAddr) -> Screen {
-    Screen::Form { kind: Form::Join(ip), fields: vec![("Navn", String::new()), ("Passord", String::new())], at: 0 }
+impl Drop for Grab {
+    fn drop(&mut self) {
+        let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags, DisableFocusChange);
+    }
+}
+
+/// Keeps the big screen from going dark in the middle of the party.
+fn stay_awake() {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("caffeinate").args(["-di", "-w", &std::process::id().to_string()]).spawn();
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetThreadExecutionState(flags: u32) -> u32;
+        }
+        // SAFETY: takes only flags: from now on, the system and the display are needed.
+        unsafe { SetThreadExecutionState(0x8000_0003) };
+    }
+}
+
+fn join_form(ip: IpAddr, (name, password): (String, String), at: usize) -> Screen {
+    Screen::Form { kind: Form::Join(ip), fields: vec![("Navn", name), ("Passord", password)], at }
 }
 
 impl App {
@@ -155,12 +190,8 @@ impl App {
     }
 
     fn hear(&mut self) {
-        let (game, me) = match &self.screen {
-            Screen::Play(client, _) => (client.game(), Some(client.id)),
-            Screen::Host(server, _) => (Some(server.game().clone()), None),
-            _ => (None, None),
-        };
-        self.sound.hear(game, me);
+        let me = if let Screen::Play(client, _) = &self.screen { Some(client.id) } else { None };
+        self.sound.hear(self.game.clone(), me);
     }
 
     fn key(&mut self, key: KeyEvent) {
@@ -179,6 +210,7 @@ impl App {
         let typing = matches!(self.screen, Screen::Form { .. });
         if matches!(key.code, KeyCode::Char('m' | 'M')) && key.kind == KeyEventKind::Press && !typing {
             self.sound.muted = !self.sound.muted;
+            self.hushed = Some(Instant::now());
             return;
         }
         if matches!(self.screen, Screen::Play(..) | Screen::Host(..)) {
@@ -215,7 +247,7 @@ impl App {
                     KeyCode::Down => *at = (*at + 1).min(games.len()),
                     KeyCode::Enter => {
                         self.screen = match games.get(*at) {
-                            Some(ip) => join_form(*ip),
+                            Some(ip) => join_form(*ip, Default::default(), 0),
                             None => {
                                 Screen::Form { kind: Form::Address, fields: vec![("IP-adresse", String::new())], at: 0 }
                             }
@@ -230,7 +262,13 @@ impl App {
                 KeyCode::Backspace => {
                     fields[*at].1.pop();
                 }
-                KeyCode::Char(c) if fields[*at].1.chars().count() < 24 => fields[*at].1.push(c),
+                KeyCode::Char(c) => {
+                    // The server cuts longer names short.
+                    let most = if fields[*at].0 == "Navn" { 10 } else { 24 };
+                    if !key.modifiers.contains(KeyModifiers::CONTROL) && fields[*at].1.chars().count() < most {
+                        fields[*at].1.push(c);
+                    }
+                }
                 KeyCode::Enter if *at + 1 < fields.len() => *at += 1,
                 KeyCode::Enter => self.submit(),
                 _ => {}
@@ -256,13 +294,22 @@ impl App {
         let value = |i: usize| fields[i].1.trim();
         let next = match *kind {
             Form::Address => match value(0).parse() {
-                Ok(ip) => Ok(join_form(ip)),
+                Ok(ip) => Ok(join_form(ip, Default::default(), 0)),
                 Err(_) => Err("Skriv en IP-adresse, for eksempel 192.168.1.20.".into()),
             },
-            Form::Join(ip) => Client::connect(ip, value(0), value(1)).map(|c| Screen::Play(c, Pad::new(self.releases))),
+            Form::Join(ip) => {
+                let typed = (value(0).to_string(), value(1).to_string());
+                let (tx, done) = channel();
+                let (name, password) = typed.clone();
+                thread::spawn(move || tx.send(Client::connect(ip, &name, &password)));
+                Ok(Screen::Connect { ip, typed, done })
+            }
             Form::Host if value(0).is_empty() => Err("Velg et passord.".into()),
             Form::Host => match Server::start(value(0).into()) {
-                Ok(server) => Ok(Screen::Host(server, 0)),
+                Ok(server) => {
+                    stay_awake();
+                    Ok(Screen::Host(server, 0))
+                }
                 Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
                     Err("Et spill kjører allerede på denne maskinen.".into())
                 }
@@ -275,6 +322,11 @@ impl App {
         }
     }
 
+    /// Esc was pressed a moment ago.
+    fn sure(&self) -> bool {
+        self.leaving.is_some_and(|t| t.elapsed() < Duration::from_secs(4))
+    }
+
     fn game_key(&mut self, key: KeyEvent) {
         let code = key.code;
         let held = key.kind == KeyEventKind::Repeat;
@@ -282,15 +334,16 @@ impl App {
             if held {
                 return;
             }
-            let sure = self.leaving.is_some_and(|t| t.elapsed() < Duration::from_secs(3));
+            self.leaving = Some(Instant::now());
+            return;
+        }
+        // Not a second Esc: without key releases, holding it looks like pressing it twice.
+        if code == KeyCode::Enter && !held && self.sure() {
+            self.leaving = None;
             match &self.screen {
                 // The server lives as long as the process.
-                Screen::Host(..) if sure => self.quit = true,
-                _ if sure => {
-                    self.leaving = None;
-                    self.screen = Screen::Menu { at: 0 };
-                }
-                _ => self.leaving = Some(Instant::now()),
+                Screen::Host(..) => self.quit = true,
+                _ => self.screen = Screen::Menu { at: 0 },
             }
             return;
         }
@@ -299,7 +352,10 @@ impl App {
                 if pad.key(key, Instant::now()) {
                     return;
                 }
-                let breaking = client.game().is_some_and(|g| g.phase == Phase::RoundEnd);
+                if code == KeyCode::Char(' ') {
+                    pad.interrupted(Instant::now());
+                }
+                let breaking = self.game.as_ref().is_some_and(|g| g.phase == Phase::RoundEnd);
                 let msg = match code {
                     KeyCode::Char(c @ '1'..='3') if breaking => ClientMsg::Pick(c as u8 - b'1'),
                     KeyCode::Char(' ') if !held => ClientMsg::Dash,
@@ -321,28 +377,55 @@ impl App {
         }
     }
 
-    fn check_connection(&mut self) {
-        if matches!(&self.screen, Screen::Play(c, _) if c.game().is_none()) {
-            self.screen = Screen::Menu { at: 0 };
-            self.error = "Mistet kontakten med spillet.".into();
+    /// Sees what has happened on the network since the last frame.
+    fn look(&mut self) {
+        if let Screen::Connect { ip, typed, done } = &mut self.screen {
+            let (ip, typed) = (*ip, std::mem::take(typed));
+            match done.try_recv() {
+                Err(TryRecvError::Empty) => {
+                    let Screen::Connect { typed: kept, .. } = &mut self.screen else { return };
+                    *kept = typed;
+                }
+                Ok(Ok(client)) => self.screen = Screen::Play(client, Pad::new(self.releases)),
+                Ok(Err(why)) => {
+                    let at = usize::from(why.contains("passord"));
+                    self.screen = join_form(ip, typed, at);
+                    self.error = why;
+                }
+                Err(TryRecvError::Disconnected) => self.screen = join_form(ip, typed, 1),
+            }
+        }
+        self.game = match &self.screen {
+            Screen::Play(client, _) => client.game(),
+            Screen::Host(server, _) => Some(Arc::new(server.game().clone())),
+            _ => None,
+        };
+        if let (Screen::Play(client, _), None) = (&self.screen, &self.game) {
+            let typed = (client.name.clone(), client.password.clone());
+            self.screen = join_form(client.ip, typed, 1);
+            self.error = "Mistet kontakten. Trykk Enter for å bli med igjen.".into();
         }
     }
 
     fn draw(&self, f: &mut Frame) {
         let time = self.started.elapsed().as_secs_f32();
-        let sure = self.leaving.is_some_and(|t| t.elapsed() < Duration::from_secs(3));
-        match &self.screen {
-            Screen::Play(client, _) => {
-                if let Some(game) = client.game() {
-                    let hint = if sure { "Trykk Esc igjen for å forlate spillet" } else { "" };
-                    arena::draw(f, &game, Some(client.id), None, time, hint);
+        let hint = match &self.screen {
+            Screen::Host(..) if self.sure() => "Enter: stopp spillet for alle",
+            _ if self.sure() => "Enter: forlat spillet",
+            _ if self.hushed.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) => {
+                if self.sound.muted {
+                    "Lyd av"
+                } else {
+                    "Lyd på"
                 }
             }
-            Screen::Host(server, at) => {
-                let game = server.game().clone();
-                let hint = if sure { "Trykk Esc igjen for å stoppe spillet for alle" } else { "" };
+            _ => "",
+        };
+        match (&self.screen, &self.game) {
+            (Screen::Play(client, _), Some(game)) => arena::draw(f, game, Some(client.id), None, time, hint),
+            (Screen::Host(server, at), Some(game)) => {
                 let info = HostInfo { ip: &server.ip, password: &server.password, at: *at, muted: self.sound.muted };
-                arena::draw(f, &game, None, Some(info), time, hint);
+                arena::draw(f, game, None, Some(info), time, hint);
             }
             _ => self.draw_menu(f, time),
         }
@@ -387,6 +470,11 @@ impl App {
                 }
                 lines.extend([Line::default(), Line::from("Enter: videre   Esc: tilbake").fg(color([150, 170, 190]))]);
             }
+            Screen::Connect { .. } => lines.extend([
+                Line::from("Kobler til...").bold().fg(color([255, 205, 70])),
+                Line::default(),
+                Line::from("Esc: avbryt").fg(color([150, 170, 190])),
+            ]),
             _ => {}
         }
         f.render_widget(Paragraph::new(lines).centered(), body);

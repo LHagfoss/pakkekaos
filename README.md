@@ -34,7 +34,7 @@ To host and play on one computer, host in one terminal and join from another.
 | Space | Dash, or throw a snowball. Dash into frozen friends to free them |
 | 1, 2, 3 | Pick an upgrade between rounds |
 | M | Mute |
-| Esc twice | Leave |
+| Esc, then Enter | Leave |
 
 On the big screen, Enter starts, B adds a bot, and the arrows change the settings.
 
