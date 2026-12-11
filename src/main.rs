@@ -1,6 +1,7 @@
 mod client;
 mod game;
 mod level;
+mod online;
 mod proto;
 mod server;
 mod ui;

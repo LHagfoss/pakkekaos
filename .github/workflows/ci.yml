@@ -43,6 +43,8 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt --component clippy
           rustup default "$RUST_VERSION"
           rustup target add $TARGETS
+          # TLS has some C in it.
+          if [[ "$RUNNER_OS" == Linux ]]; then sudo apt-get install -qy musl-tools; fi
       - name: Check
         run: |
           cargo fmt --all -- --check

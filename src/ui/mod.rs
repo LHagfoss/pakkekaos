@@ -37,6 +37,7 @@ use self::{arena::HostInfo, canvas::color, keys::Pad, sound::Sound};
 use crate::{
     client::{Client, Finder},
     game::{Game, Phase},
+    online::{self, Place, Tunnel},
     proto::ClientMsg,
     server::Server,
 };
@@ -56,19 +57,38 @@ enum Screen {
     },
     /// Joining, with what was typed.
     Connect {
-        ip: IpAddr,
+        place: Place,
         typed: (String, String),
         done: Receiver<Result<Client, String>>,
     },
     Play(Client, Pad),
-    /// The game, and the setting the host is on.
-    Host(Arc<Server>, usize),
+    Host(Host),
 }
 
-#[derive(Clone, Copy)]
+struct Host {
+    server: Arc<Server>,
+    /// The setting the host is on.
+    at: usize,
+    /// For playing over the internet, or why that did not work.
+    online: Option<Result<Tunnel, &'static str>>,
+}
+
+impl Host {
+    fn go_online(&mut self) {
+        if let Some(Ok(tunnel)) = &self.online
+            && !matches!(tunnel.state(), online::State::Failed)
+        {
+            return;
+        }
+        let port = self.server.listen_online().map_err(|_| "Fikk ikke åpnet en port");
+        self.online = Some(port.and_then(Tunnel::open));
+    }
+}
+
+#[derive(Clone)]
 enum Form {
     Address,
-    Join(IpAddr),
+    Join(Place),
     Host,
 }
 
@@ -175,8 +195,8 @@ fn stay_awake() {
     }
 }
 
-fn join_form(ip: IpAddr, (name, password): (String, String), at: usize) -> Screen {
-    Screen::Form { kind: Form::Join(ip), fields: vec![("Navn", name), ("Passord", password)], at }
+fn join_form(place: Place, (name, password): (String, String), at: usize) -> Screen {
+    Screen::Form { kind: Form::Join(place), fields: vec![("Navn", name), ("Passord", password)], at }
 }
 
 impl App {
@@ -247,10 +267,12 @@ impl App {
                     KeyCode::Down => *at = (*at + 1).min(games.len()),
                     KeyCode::Enter => {
                         self.screen = match games.get(*at) {
-                            Some(ip) => join_form(*ip, Default::default(), 0),
-                            None => {
-                                Screen::Form { kind: Form::Address, fields: vec![("IP-adresse", String::new())], at: 0 }
-                            }
+                            Some(ip) => join_form(Place::Near(*ip), Default::default(), 0),
+                            None => Screen::Form {
+                                kind: Form::Address,
+                                fields: vec![("Kode eller IP", String::new())],
+                                at: 0,
+                            },
                         }
                     }
                     _ => {}
@@ -264,7 +286,11 @@ impl App {
                 }
                 KeyCode::Char(c) => {
                     // The server cuts longer names short.
-                    let most = if fields[*at].0 == "Navn" { 10 } else { 24 };
+                    let most = match fields[*at].0 {
+                        "Navn" => 10,
+                        "Passord" => 24,
+                        _ => 100,
+                    };
                     if !key.modifiers.contains(KeyModifiers::CONTROL) && fields[*at].1.chars().count() < most {
                         fields[*at].1.push(c);
                     }
@@ -292,23 +318,24 @@ impl App {
     fn submit(&mut self) {
         let Screen::Form { kind, fields, .. } = &self.screen else { return };
         let value = |i: usize| fields[i].1.trim();
-        let next = match *kind {
-            Form::Address => match value(0).parse() {
-                Ok(ip) => Ok(join_form(ip, Default::default(), 0)),
-                Err(_) => Err("Skriv en IP-adresse, for eksempel 192.168.1.20.".into()),
+        let next = match kind.clone() {
+            Form::Address => match Place::parse(value(0)) {
+                Some(place) => Ok(join_form(place, Default::default(), 0)),
+                None => Err("Skriv koden fra verten, eller en IP-adresse som 192.168.1.20.".into()),
             },
-            Form::Join(ip) => {
+            Form::Join(place) => {
                 let typed = (value(0).to_string(), value(1).to_string());
                 let (tx, done) = channel();
                 let (name, password) = typed.clone();
-                thread::spawn(move || tx.send(Client::connect(ip, &name, &password)));
-                Ok(Screen::Connect { ip, typed, done })
+                let to = place.clone();
+                thread::spawn(move || tx.send(Client::connect(to, &name, &password)));
+                Ok(Screen::Connect { place, typed, done })
             }
             Form::Host if value(0).is_empty() => Err("Velg et passord.".into()),
             Form::Host => match Server::start(value(0).into()) {
                 Ok(server) => {
                     stay_awake();
-                    Ok(Screen::Host(server, 0))
+                    Ok(Screen::Host(Host { server, at: 0, online: None }))
                 }
                 Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
                     Err("Et spill kjører allerede på denne maskinen.".into())
@@ -364,13 +391,14 @@ impl App {
                 };
                 client.send(&msg);
             }
-            Screen::Host(server, at) => match code {
-                KeyCode::Up => *at = at.saturating_sub(1),
-                KeyCode::Down => *at = (*at + 1).min(arena::SETTINGS - 1),
-                KeyCode::Left => server.game().adjust(*at, false),
-                KeyCode::Right => server.game().adjust(*at, true),
-                KeyCode::Enter if !held => server.game().start(),
-                KeyCode::Char('b' | 'B') => server.game().add_bot(),
+            Screen::Host(host) => match code {
+                KeyCode::Char('n' | 'N') if !held => host.go_online(),
+                KeyCode::Up => host.at = host.at.saturating_sub(1),
+                KeyCode::Down => host.at = (host.at + 1).min(arena::SETTINGS - 1),
+                KeyCode::Left => host.server.game().adjust(host.at, false),
+                KeyCode::Right => host.server.game().adjust(host.at, true),
+                KeyCode::Enter if !held => host.server.game().start(),
+                KeyCode::Char('b' | 'B') => host.server.game().add_bot(),
                 _ => {}
             },
             _ => {}
@@ -379,8 +407,8 @@ impl App {
 
     /// Sees what has happened on the network since the last frame.
     fn look(&mut self) {
-        if let Screen::Connect { ip, typed, done } = &mut self.screen {
-            let (ip, typed) = (*ip, std::mem::take(typed));
+        if let Screen::Connect { place, typed, done } = &mut self.screen {
+            let (place, typed) = (place.clone(), std::mem::take(typed));
             match done.try_recv() {
                 Err(TryRecvError::Empty) => {
                     let Screen::Connect { typed: kept, .. } = &mut self.screen else { return };
@@ -389,20 +417,20 @@ impl App {
                 Ok(Ok(client)) => self.screen = Screen::Play(client, Pad::new(self.releases)),
                 Ok(Err(why)) => {
                     let at = usize::from(why.contains("passord"));
-                    self.screen = join_form(ip, typed, at);
+                    self.screen = join_form(place, typed, at);
                     self.error = why;
                 }
-                Err(TryRecvError::Disconnected) => self.screen = join_form(ip, typed, 1),
+                Err(TryRecvError::Disconnected) => self.screen = join_form(place, typed, 1),
             }
         }
         self.game = match &self.screen {
             Screen::Play(client, _) => client.game(),
-            Screen::Host(server, _) => Some(Arc::new(server.game().clone())),
+            Screen::Host(host) => Some(Arc::new(host.server.game().clone())),
             _ => None,
         };
         if let (Screen::Play(client, _), None) = (&self.screen, &self.game) {
             let typed = (client.name.clone(), client.password.clone());
-            self.screen = join_form(client.ip, typed, 1);
+            self.screen = join_form(client.place.clone(), typed, 1);
             self.error = "Mistet kontakten. Trykk Enter for å bli med igjen.".into();
         }
     }
@@ -423,8 +451,14 @@ impl App {
         };
         match (&self.screen, &self.game) {
             (Screen::Play(client, _), Some(game)) => arena::draw(f, game, Some(client.id), None, time, hint),
-            (Screen::Host(server, at), Some(game)) => {
-                let info = HostInfo { ip: &server.ip, password: &server.password, at: *at, muted: self.sound.muted };
+            (Screen::Host(host), Some(game)) => {
+                let info = HostInfo {
+                    ip: &host.server.ip,
+                    password: &host.server.password,
+                    at: host.at,
+                    muted: self.sound.muted,
+                    online: host.online.as_ref().map(|t| t.as_ref().map(Tunnel::state).map_err(|e| *e)),
+                };
                 arena::draw(f, game, None, Some(info), time, hint);
             }
             _ => self.draw_menu(f, time),
@@ -461,7 +495,7 @@ impl App {
                     let name = if here { "Spillet på denne maskinen".into() } else { format!("Spill på {ip}") };
                     lines.push(pick(i == at, name));
                 }
-                lines.push(pick(at == games.len(), "Skriv IP-adresse".into()));
+                lines.push(pick(at == games.len(), "Skriv kode eller IP-adresse".into()));
             }
             Screen::Form { fields, at, .. } => {
                 for (i, (label, value)) in fields.iter().enumerate() {
