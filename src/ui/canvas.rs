@@ -135,18 +135,21 @@ impl Canvas {
 
     /// Big text centred on screen pixel (x, y), `size` pixels per font pixel, with a shadow.
     pub fn text(&mut self, x: f32, y: f32, size: f32, text: &str, c: Rgb) {
-        let left = x - (text.chars().count() as f32 * 4.0 - 1.0) * size / 2.0;
+        let left = x - text_width(text) * size / 2.0;
         for (off, c) in [(size * 0.5, [8, 10, 16]), (0.0, c)] {
-            for (n, ch) in text.chars().enumerate() {
+            let mut at = 0;
+            for ch in text.chars() {
+                let wide = glyph(ch).len() / 5;
                 for (i, on) in glyph(ch).bytes().enumerate() {
                     if on == b'1' {
-                        let gx = left + (n * 4 + i % 3) as f32 * size;
-                        let gy = y + ((i / 3) as f32 - 2.5) * size;
+                        let gx = left + (at + i % wide) as f32 * size;
+                        let gy = y + ((i / wide) as f32 - 2.5) * size;
                         let (x0, y0) = ((gx + off).round() as i32, (gy + off).round() as i32);
                         let end = |v: f32| (v + off + size).round() as i32;
                         self.block(x0, y0, end(gx), end(gy), c);
                     }
                 }
+                at += wide + 1;
             }
         }
     }
@@ -186,7 +189,12 @@ impl Canvas {
     }
 }
 
-/// 3x5 pixels, row by row.
+/// How many font pixels wide big text is.
+pub fn text_width(text: &str) -> f32 {
+    text.chars().map(|c| glyph(c).len() / 5 + 1).sum::<usize>() as f32 - 1.0
+}
+
+/// Five rows of pixels, from the top. Most letters are three wide.
 fn glyph(c: char) -> &'static str {
     match c {
         'A' => "111101111101101",
@@ -201,8 +209,8 @@ fn glyph(c: char) -> &'static str {
         'J' => "001001001101111",
         'K' => "101101110101101",
         'L' => "100100100100111",
-        'M' => "101111111101101",
-        'N' => "110101101101101",
+        'M' => "1000111011101011000110001",
+        'N' => "10011101101110011001",
         'O' | '0' => "111101101101111",
         'P' => "111101111100100",
         'R' => "110101110101101",
@@ -210,7 +218,7 @@ fn glyph(c: char) -> &'static str {
         'T' => "111010010010010",
         'U' => "101101101101111",
         'V' => "101101101101010",
-        'W' => "101101111111101",
+        'W' => "1000110001101011101110001",
         'X' => "101101010101101",
         'Y' => "101101010010010",
         'Z' => "111001010100111",

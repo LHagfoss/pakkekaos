@@ -1,5 +1,7 @@
 //! Rules and simulation. No IO, so a whole match can be stepped in a test.
 
+pub mod demo;
+
 use serde::{Deserialize, Serialize};
 
 use crate::level::{self, LEVELS, Level};
