@@ -27,10 +27,15 @@ jobs:
       matrix:
         include:
           - { runner: macos-15, platform: macos-universal, targets: aarch64-apple-darwin x86_64-apple-darwin }
-          - { runner: ubuntu-24.04, platform: linux-x86_64, targets: x86_64-unknown-linux-gnu }
+          - { runner: ubuntu-24.04, platform: linux-x86_64, targets: x86_64-unknown-linux-musl }
+          - { runner: ubuntu-24.04-arm, platform: linux-aarch64, targets: aarch64-unknown-linux-musl }
+          - { runner: windows-2025, platform: windows-x86_64, targets: x86_64-pc-windows-msvc }
+    defaults:
+      run:
+        shell: bash
     env:
       TARGETS: ${{ matrix.targets }}
-      ASSET: pakkekaos-${{ matrix.platform }}.tar.gz
+      ASSET: pakkekaos-${{ matrix.platform }}.${{ startsWith(matrix.platform, 'windows') && 'zip' || 'tar.gz' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust
@@ -55,13 +60,34 @@ jobs:
           if [[ "$RUNNER_OS" == macOS ]]; then
             lipo -create "${bins[@]}" -output dist/pakkekaos
             codesign --force --sign - dist/pakkekaos
+          elif [[ "$RUNNER_OS" == Windows ]]; then
+            cp "${bins[0]}.exe" dist/pakkekaos.exe
           else
             cp "${bins[0]}" dist/pakkekaos
           fi
       - name: Verify tag matches Cargo version
         if: github.ref_type == 'tag'
         run: test "$(dist/pakkekaos --version)" = "pakkekaos ${GITHUB_REF_NAME#v}"
+      - name: Package and test the installer (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Compress-Archive dist/pakkekaos.exe "dist/$env:ASSET"
+          Remove-Item dist/pakkekaos.exe
+          $hash = (Get-FileHash -Algorithm SHA256 "dist/$env:ASSET").Hash.ToLower()
+          Set-Content dist/SHA256SUMS "$hash  $env:ASSET"
+          $env:PAKKEKAOS_INSTALL_ARTIFACTS = "$PWD/dist"
+          $env:PAKKEKAOS_INSTALL_ANIMATE = '1'
+          $env:PAKKEKAOS_BIN_DIR = "$env:RUNNER_TEMP/bin"
+          # Twice, since updating replaces the old one.
+          Get-Content -Raw scripts/install.ps1 | Invoke-Expression
+          $env:PAKKEKAOS_HAVE = '0.0.1'
+          Get-Content -Raw scripts/install.ps1 | Invoke-Expression
+          & "$env:RUNNER_TEMP/bin/pakkekaos.exe" --version
+          Remove-Item dist/SHA256SUMS
       - name: Package and test the installer
+        if: runner.os != 'Windows'
         run: |
           tar -czf "dist/$ASSET" -C dist pakkekaos
           rm dist/pakkekaos
@@ -93,5 +119,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          sha256sum pakkekaos-{macos-universal,linux-x86_64}.tar.gz > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes SHA256SUMS ./*.tar.gz
+          sha256sum pakkekaos-{macos-universal,linux-x86_64,linux-aarch64}.tar.gz pakkekaos-windows-x86_64.zip > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes SHA256SUMS ./*.tar.gz ./*.zip

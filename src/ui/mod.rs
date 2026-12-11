@@ -72,6 +72,9 @@ struct App {
     sound: Sound,
     /// The terminal can tell us when keys are released.
     releases: bool,
+    /// Keys held now. Windows reports repeats as new presses.
+    #[cfg(windows)]
+    down: Vec<KeyCode>,
 }
 
 const MENU: [&str; 3] = ["Bli med", "Vær vert (storskjerm)", "Avslutt"];
@@ -84,13 +87,16 @@ pub fn run(terminal: &mut DefaultTerminal) -> io::Result<()> {
         leaving: None,
         quit: false,
         sound: Sound::new(),
-        releases: supports_keyboard_enhancement().unwrap_or(false),
+        // Windows always tells, without being asked.
+        releases: cfg!(windows) || supports_keyboard_enhancement().unwrap_or(false),
+        #[cfg(windows)]
+        down: vec![],
     };
     let mut grabbed = false;
     while !app.quit {
         app.check_connection();
         let playing = matches!(app.screen, Screen::Play(..));
-        if playing != grabbed {
+        if playing != grabbed && !cfg!(windows) {
             grabbed = playing;
             grab_keys(playing && app.releases)?;
         }
@@ -102,6 +108,8 @@ pub fn run(terminal: &mut DefaultTerminal) -> io::Result<()> {
             match event::read()? {
                 Input::Key(key) => app.key(key),
                 Input::FocusLost => {
+                    #[cfg(windows)]
+                    app.down.clear();
                     if let Screen::Play(_, pad) = &mut app.screen {
                         pad.clear();
                     }
@@ -156,6 +164,8 @@ impl App {
     }
 
     fn key(&mut self, key: KeyEvent) {
+        #[cfg(windows)]
+        let key = self.mark_repeat(key);
         if key.kind == KeyEventKind::Release {
             if let Screen::Play(_, pad) = &mut self.screen {
                 pad.key(key, Instant::now());
@@ -227,6 +237,18 @@ impl App {
             },
             _ => {}
         }
+    }
+
+    #[cfg(windows)]
+    fn mark_repeat(&mut self, mut key: KeyEvent) -> KeyEvent {
+        let held = self.down.contains(&key.code);
+        match key.kind {
+            KeyEventKind::Release => self.down.retain(|c| *c != key.code),
+            KeyEventKind::Press if held => key.kind = KeyEventKind::Repeat,
+            _ if !held => self.down.push(key.code),
+            _ => {}
+        }
+        key
     }
 
     fn submit(&mut self) {

@@ -4,7 +4,7 @@
 //! so there a key counts as held until its repeats stop coming.
 
 use std::{
-    process::Command,
+    process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -28,15 +28,30 @@ pub struct Pad {
     held: Vec<Held>,
     sent: Dir,
     releases: bool,
-    /// macOS key repeat: time before the first repeat, and between the rest.
+    /// The system's key repeat: time before the first repeat, and between the rest.
     first: Duration,
     again: Duration,
 }
 
-fn setting(name: &str, default: u64) -> Duration {
-    let out = Command::new("defaults").args(["read", "-g", name]).output();
-    let ticks = out.ok().and_then(|o| String::from_utf8(o.stdout).ok()?.trim().parse().ok());
-    Duration::from_millis(ticks.unwrap_or(default).clamp(1, 60) * 1000 / 60)
+/// The number at the end of what a command prints.
+fn ask(command: &str, args: &[&str]) -> Option<u64> {
+    let out = Command::new(command).args(args).stdin(Stdio::null()).output().ok()?;
+    String::from_utf8(out.stdout).ok()?.split_whitespace().last()?.parse().ok()
+}
+
+/// How long the system waits before repeating a held key, and between repeats.
+fn repeats() -> (Duration, Duration) {
+    let (first, again) = if cfg!(target_os = "macos") {
+        // In sixtieths of a second.
+        let ms = |name, default| ask("defaults", &["read", "-g", name]).unwrap_or(default) * 1000 / 60;
+        (ms("InitialKeyRepeat", 25), ms("KeyRepeat", 6))
+    } else {
+        let ms = |name, default| {
+            ask("gsettings", &["get", "org.gnome.desktop.peripherals.keyboard", name]).unwrap_or(default)
+        };
+        (ms("delay", 500), ms("repeat-interval", 33))
+    };
+    (Duration::from_millis(first.clamp(16, 1000)), Duration::from_millis(again.clamp(16, 1000)))
 }
 
 fn direction(code: KeyCode) -> Option<Dir> {
@@ -51,11 +66,7 @@ fn direction(code: KeyCode) -> Option<Dir> {
 
 impl Pad {
     pub fn new(releases: bool) -> Self {
-        let (first, again) = if releases {
-            (Duration::ZERO, Duration::ZERO)
-        } else {
-            (setting("InitialKeyRepeat", 25), setting("KeyRepeat", 6))
-        };
+        let (first, again) = if releases { (Duration::ZERO, Duration::ZERO) } else { repeats() };
         Self { held: vec![], sent: (0, 0), releases, first, again }
     }
 
