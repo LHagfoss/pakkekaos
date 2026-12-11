@@ -27,6 +27,8 @@ struct Held {
 pub struct Pad {
     held: Vec<Held>,
     sent: Dir,
+    /// When it was sent.
+    at: Instant,
     releases: bool,
     /// The system's key repeat: time before the first repeat, and between the rest.
     first: Duration,
@@ -67,7 +69,16 @@ fn direction(code: KeyCode) -> Option<Dir> {
 impl Pad {
     pub fn new(releases: bool) -> Self {
         let (first, again) = if releases { (Duration::ZERO, Duration::ZERO) } else { repeats() };
-        Self { held: vec![], sent: (0, 0), releases, first, again }
+        Self { held: vec![], sent: (0, 0), at: Instant::now(), releases, first, again }
+    }
+
+    /// Another key stops the repeats of the one held, so keep running for a moment.
+    pub fn interrupted(&mut self, now: Instant) {
+        if !self.releases {
+            for h in &mut self.held {
+                h.until = h.until.map(|t| t.max(now + self.first));
+            }
+        }
     }
 
     pub fn clear(&mut self) {
@@ -103,13 +114,14 @@ impl Pad {
     }
 
     /// The direction to send, when it is not the one sent last.
+    /// Repeated every second, so the server knows we are still here.
     pub fn changed(&mut self, now: Instant) -> Option<Dir> {
         self.held.retain(|h| h.until.is_none_or(|t| now < t));
         // The newest key wins when two point opposite ways.
         let newest = |f: fn(Dir) -> i8| self.held.iter().rev().map(|h| f(h.dir)).find(|v| *v != 0).unwrap_or(0);
         let dir = (newest(|d| d.0), newest(|d| d.1));
-        (dir != self.sent).then(|| {
-            self.sent = dir;
+        (dir != self.sent || now.saturating_duration_since(self.at) >= Duration::from_secs(1)).then(|| {
+            (self.sent, self.at) = (dir, now);
             dir
         })
     }
@@ -123,7 +135,8 @@ mod tests {
 
     fn pad(releases: bool) -> Pad {
         let ms = Duration::from_millis;
-        Pad { held: vec![], sent: (0, 0), releases, first: ms(400), again: ms(90) }
+        let at = Instant::now() + Duration::from_secs(60);
+        Pad { held: vec![], sent: (0, 0), at, releases, first: ms(400), again: ms(90) }
     }
 
     fn key(c: char, kind: KeyEventKind) -> KeyEvent {
@@ -159,6 +172,8 @@ mod tests {
         let at = |ms| t + Duration::from_millis(ms);
         p.key(key('w', KeyEventKind::Press), at(0));
         assert_eq!(p.changed(at(0)), Some((0, -1)));
+        // Leave the every-second repeat out of this.
+        p.at = at(60_000);
         for ms in (0..20).map(|n| 400 + n * 90) {
             assert_eq!(p.changed(at(ms)), None, "stopped at {ms}");
             p.key(key('w', KeyEventKind::Press), at(ms));
@@ -166,6 +181,15 @@ mod tests {
         let last = 400 + 19 * 90;
         assert_eq!(p.changed(at(last + 140)), None);
         assert_eq!(p.changed(at(last + 151)), Some((0, 0)));
+    }
+
+    #[test]
+    fn the_direction_is_repeated_every_second() {
+        let (mut p, t) = (pad(true), Instant::now());
+        p.at = t;
+        assert_eq!(p.changed(t + Duration::from_millis(900)), None);
+        assert_eq!(p.changed(t + Duration::from_millis(1000)), Some((0, 0)));
+        assert_eq!(p.changed(t + Duration::from_millis(1100)), None);
     }
 
     #[test]

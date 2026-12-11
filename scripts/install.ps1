@@ -94,6 +94,10 @@ function Install-Pakkekaos {
         if (($line[0] -split '\s')[0] -ne $hash) { throw 'The download is damaged. Try again.' }
         Expand-Archive $zip -DestinationPath $tmp
 
+        # Before touching the version already installed.
+        $version = ([string](& (Join-Path $tmp 'pakkekaos.exe') --version)) -replace '^\S+ '
+        if ($LASTEXITCODE -ne 0) { throw 'Pakkekaos does not run on this computer.' }
+
         New-Item -ItemType Directory -Force -Path $bin | Out-Null
         $exe = Join-Path $bin 'pakkekaos.exe'
         $old = "$exe.old"
@@ -102,8 +106,6 @@ function Install-Pakkekaos {
         if (Test-Path $old) { $old = "$exe.$([Guid]::NewGuid()).old" }
         if (Test-Path $exe) { Move-Item -Force $exe $old }
         Move-Item (Join-Path $tmp 'pakkekaos.exe') $exe
-        $version = ([string](& $exe --version)) -replace '^\S+ '
-        if ($LASTEXITCODE -ne 0) { throw 'Pakkekaos does not run on this computer.' }
         Move-Bar 100 'Unwrapping...'
     } finally {
         Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue

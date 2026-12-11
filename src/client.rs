@@ -14,14 +14,19 @@ use crate::{
     server,
 };
 
-#[derive(Default)]
+/// The most bytes a state may take.
+const MAX_STATE: usize = 1 << 18;
+
 struct Inbox {
-    game: Option<Game>,
+    game: Arc<Game>,
     lost: bool,
 }
 
 pub struct Client {
     pub id: u8,
+    pub ip: IpAddr,
+    pub name: String,
+    pub password: String,
     stream: TcpStream,
     inbox: Arc<Mutex<Inbox>>,
 }
@@ -41,22 +46,32 @@ impl Client {
         stream.set_read_timeout(Some(wait))?;
         stream.set_write_timeout(Some(wait))?;
         let (name, password) = (name.to_string(), password.to_string());
-        proto::send(&stream, &ClientMsg::Hello { version: VERSION, name, password })?;
+        let hello = ClientMsg::Hello { version: VERSION, name: name.clone(), password: password.clone() };
+        proto::send(&stream, &hello)?;
         let id = match proto::recv(&stream, 1024)? {
             ServerMsg::Welcome(id) => id,
             ServerMsg::Denied(why) => return Err(io::Error::other(why)),
             ServerMsg::State(_) => return Err(io::Error::other("Uventet svar.")),
         };
-        let inbox = Arc::new(Mutex::new(Inbox::default()));
+        let ServerMsg::State(game) = proto::recv(&stream, MAX_STATE)? else {
+            return Err(io::Error::other("Uventet svar."));
+        };
+        if !game.sane() {
+            return Err(io::Error::other("Uventet svar."));
+        }
+        let inbox = Arc::new(Mutex::new(Inbox { game: Arc::new(*game), lost: false }));
         let (from, to) = (stream.try_clone()?, inbox.clone());
         thread::spawn(move || {
             // The server sends 30 states a second, so silence means it is gone.
-            while let Ok(ServerMsg::State(game)) = proto::recv(&from, 1 << 20) {
-                to.lock().unwrap().game = Some(*game);
+            while let Ok(ServerMsg::State(game)) = proto::recv(&from, MAX_STATE) {
+                if !game.sane() {
+                    break;
+                }
+                to.lock().unwrap().game = Arc::new(*game);
             }
             to.lock().unwrap().lost = true;
         });
-        Ok(Self { id, stream, inbox })
+        Ok(Self { id, ip, name, password, stream, inbox })
     }
 
     pub fn send(&self, msg: &ClientMsg) {
@@ -66,9 +81,9 @@ impl Client {
     }
 
     /// The latest state, or `None` once the connection is lost.
-    pub fn game(&self) -> Option<Game> {
+    pub fn game(&self) -> Option<Arc<Game>> {
         let inbox = self.inbox.lock().unwrap();
-        (!inbox.lost).then(|| inbox.game.clone().unwrap_or_default())
+        (!inbox.lost).then(|| inbox.game.clone())
     }
 }
 

@@ -10,6 +10,11 @@ pub const H: f32 = 84.0;
 pub const SLEIGH: (f32, f32) = (W / 2.0, H / 2.0);
 pub const MAX_PLAYERS: usize = 12;
 const EVENT_SECS: f32 = 10.0;
+/// How long everyone must stand still, and the warning before it.
+const STILL: f32 = 3.5;
+const STILL_WARNING: f32 = 3.0;
+/// The points it takes to be king.
+const KING: u16 = 5;
 /// How many rounds the host can choose.
 const ROUNDS: [u8; 4] = [3, 5, 7, 10];
 const ROUND_SECS: [u16; 5] = [60, 90, 120, 180, 240];
@@ -43,9 +48,13 @@ pub enum Event {
     Runaway,
     Deer,
     Bombs,
+    /// Somebody holds a bomb, and touching passes it on.
+    Potato,
+    /// Whoever moves when the music stops turns to ice.
+    Stop,
 }
 
-const EVENTS: [Event; 10] = [
+const EVENTS: [Event; 12] = [
     Event::Ice,
     Event::Dark,
     Event::Rain,
@@ -56,6 +65,8 @@ const EVENTS: [Event; 10] = [
     Event::Runaway,
     Event::Deer,
     Event::Bombs,
+    Event::Potato,
+    Event::Stop,
 ];
 
 /// What a mystery box gives.
@@ -137,6 +148,7 @@ pub struct Item {
     pub y: f32,
     pub value: u8,
     /// Seconds until it can be picked up.
+    #[serde(skip)]
     cold: f32,
 }
 
@@ -144,8 +156,11 @@ pub struct Item {
 pub struct Snowball {
     pub x: f32,
     pub y: f32,
+    #[serde(skip)]
     v: (f32, f32),
+    #[serde(skip)]
     by: u8,
+    #[serde(skip)]
     left: f32,
 }
 
@@ -155,6 +170,7 @@ pub struct Roller {
     pub x: f32,
     pub y: f32,
     pub v: (f32, f32),
+    #[serde(skip)]
     left: f32,
 }
 
@@ -186,17 +202,26 @@ pub struct Player {
     /// This round, and the whole match up to the last finished round.
     pub tally: Tally,
     pub total: Tally,
+    #[serde(skip)]
     ammo: u8,
     /// Time before a chimney works again.
+    #[serde(skip)]
     warp: f32,
+    #[serde(skip)]
     dir: (f32, f32),
     /// The last way they ran, for dashing while standing still.
+    #[serde(skip)]
     face: (f32, f32),
     /// A dash pressed a little early still happens.
+    #[serde(skip)]
     want: f32,
+    #[serde(skip)]
     cooldown: f32,
+    #[serde(skip)]
     immune: f32,
+    #[serde(skip)]
     bot: bool,
+    #[serde(skip)]
     think: f32,
 }
 
@@ -210,6 +235,7 @@ pub struct Game {
     pub rules: Rules,
     /// The map, and the ones still to come.
     pub level: u8,
+    #[serde(skip)]
     maps: Vec<u8>,
     /// Active events and their time left, newest last.
     pub events: Vec<(Event, f32)>,
@@ -234,17 +260,34 @@ pub struct Game {
     pub bolts: Vec<(f32, f32, f32)>,
     /// The box just opened, by whom, and how long to show it.
     pub shout: Option<(Power, u8, f32)>,
+    /// Who has the bomb, seconds until it blows, and until it can be passed on.
+    pub potato: Option<(u8, f32, f32)>,
+    /// The leader, whom everyone wants to knock over.
+    pub king: Option<u8>,
     pub news: String,
+    #[serde(skip)]
     news_left: f32,
+    #[serde(skip)]
     deck: Vec<Event>,
+    #[serde(skip)]
     next_event: f32,
+    #[serde(skip)]
     sleigh_to: (f32, f32),
+    #[serde(skip)]
     spawn: f32,
+    #[serde(skip)]
     box_in: f32,
+    #[serde(skip)]
     bomb_in: f32,
+    #[serde(skip)]
     roll_in: f32,
+    #[serde(skip)]
     icicle_in: f32,
+    #[serde(skip)]
     golden: u8,
+    /// Somebody already got the bonus for delivering at the last moment.
+    #[serde(skip)]
+    photo: bool,
 }
 
 impl Default for Game {
@@ -272,6 +315,8 @@ impl Default for Game {
             shards: vec![],
             bolts: vec![],
             shout: None,
+            potato: None,
+            king: None,
             news: String::new(),
             news_left: 0.0,
             deck: vec![],
@@ -283,6 +328,7 @@ impl Default for Game {
             roll_in: 0.0,
             icicle_in: 0.0,
             golden: 0,
+            photo: false,
         }
     }
 }
@@ -336,7 +382,7 @@ impl Player {
     fn scatter(&mut self, items: &mut Vec<Item>, level: &Level) {
         let keep = if self.has(Upgrade::Helmet) && self.online { self.carry.len().div_ceil(2) } else { 0 };
         for value in self.carry.drain(keep..) {
-            let (x, y) = ((self.x + rnd(-7.0, 7.0)).clamp(3.0, W - 3.0), (self.y + rnd(-5.0, 5.0)).clamp(3.0, H - 3.0));
+            let (x, y) = ((self.x + rnd(-7.0, 7.0)).clamp(3.0, W - 3.0), (self.y + rnd(-5.0, 5.0)).clamp(7.0, H - 3.0));
             let (x, y) = if level.solid(x, y) { (self.x, self.y) } else { (x, y) };
             items.push(Item { x, y, value, cold: 0.5 });
         }
@@ -348,7 +394,7 @@ impl Player {
 
     fn steer(
         &mut self,
-        (dt, level): (f32, u8),
+        (dt, level, chase): (f32, u8, Option<(f32, f32)>),
         items: &[Item],
         prey: &[(u8, f32, f32)],
         sleigh: (f32, f32),
@@ -370,7 +416,9 @@ impl Player {
         let full = self.room() - usize::from(self.id.is_multiple_of(2));
         let home = self.carry.len() >= full || (hurry && !self.carry.is_empty());
         let gift = boxes.iter().find(|b| self.power.is_none() && (b.0 - self.x).abs() + (b.1 - self.y).abs() < 22.0);
-        let goal = if let Some(b) = gift {
+        let goal = if let Some(at) = chase {
+            at
+        } else if let Some(b) = gift {
             *b
         } else if home {
             sleigh
@@ -408,7 +456,7 @@ impl Player {
         }
     }
 
-    fn run(&mut self, dt: f32, level: &Level, ice: bool, wind: f32) {
+    fn run(&mut self, dt: f32, level: &Level, ice: bool, wind: f32, boost: f32) {
         let solid = self.frozen > 0.0;
         for t in [
             &mut self.dash,
@@ -447,7 +495,7 @@ impl Player {
         } else {
             let shoes = if self.has(Upgrade::Shoes) { 5.0 } else { 0.0 };
             let rocket = if self.power == Some(Power::Rocket) { 22.0 } else { 0.0 };
-            28.0 + shoes + rocket - 12.0 * (self.carry.len() as f32 / self.room() as f32).min(1.0)
+            28.0 + boost + shoes + rocket - 12.0 * (self.carry.len() as f32 / self.room() as f32).min(1.0)
         };
         let grip = match (self.dash > 0.0, ice) {
             (true, _) => 40.0,
@@ -483,6 +531,25 @@ impl Game {
         level::get(self.level)
     }
 
+    /// A state from the network that is safe to draw.
+    pub fn sane(&self) -> bool {
+        let near = |x: f32, y: f32| x.abs() < 1000.0 && y.abs() < 1000.0;
+        let spots = [&self.bombs, &self.booms, &self.icicles, &self.shards, &self.bolts];
+        let word = |s: &str| s.len() < 200 && !s.chars().any(char::is_control);
+        usize::from(self.level) < LEVELS.len()
+            && usize::from(self.rules.kaos) < KAOS.len()
+            && (1..=ROUNDS[ROUNDS.len() - 1]).contains(&self.rules.rounds)
+            && self.players.len() <= MAX_PLAYERS
+            && self.items.len() + self.snowballs.len() + self.rollers.len() + self.deer.len() < 1000
+            && self.boxes.len() + self.events.len() + spots.iter().map(|v| v.len()).sum::<usize>() < 1000
+            && self.players.iter().all(|p| near(p.x, p.y) && near(p.vx, p.vy) && word(&p.name) && p.carry.len() < 50)
+            && self.items.iter().all(|i| near(i.x, i.y))
+            && self.rollers.iter().all(|r| near(r.x, r.y))
+            && spots.into_iter().flatten().all(|s| near(s.0, s.1))
+            && near(self.sleigh.0, self.sleigh.1)
+            && word(&self.news)
+    }
+
     pub fn join(&mut self, name: &str, bot: bool) -> Result<u8, &'static str> {
         let name: String = name.trim().chars().filter(|c| c.is_alphanumeric() || " -_".contains(*c)).take(10).collect();
         if name.is_empty() {
@@ -497,13 +564,26 @@ impl Game {
             return Ok(p.id);
         }
         let free = (0..MAX_PLAYERS as u8).find(|id| self.players.iter().all(|p| p.id != *id));
-        let id = free.ok_or("Spillet er fullt.")?;
+        let Some(id) = free else {
+            // People come before bots, and before those who have left.
+            let seat = self.players.iter().position(|p| p.bot);
+            let seat = seat.or_else(|| self.players.iter().position(|p| !p.online)).filter(|_| !bot);
+            let p = &mut self.players[seat.ok_or("Spillet er fullt.")?];
+            if !p.bot {
+                p.reset();
+                (p.score, p.total) = (0, Tally::default());
+                p.upgrades.clear();
+                p.offer.clear();
+            }
+            (p.name, p.bot, p.online, p.dir) = (name, false, true, (0.0, 0.0));
+            return Ok(p.id);
+        };
         let a = f32::from(id) / MAX_PLAYERS as f32 * std::f32::consts::TAU;
         self.players.push(Player {
             id,
             name,
-            x: SLEIGH.0 + 30.0 * a.cos(),
-            y: SLEIGH.1 + 16.0 * a.sin(),
+            x: SLEIGH.0 + 26.0 * a.cos(),
+            y: SLEIGH.1 + 14.0 * a.sin(),
             online: true,
             face: (0.0, 1.0),
             bot,
@@ -627,6 +707,7 @@ impl Game {
                 }
                 self.items.clear();
                 self.boxes.clear();
+                self.king = None;
             }
             _ => {}
         }
@@ -642,6 +723,77 @@ impl Game {
         self.events.iter().any(|(x, _)| *x == e)
     }
 
+    /// Seconds until everyone must stand still, or until they may move again.
+    pub fn stop_warning(&self) -> Option<f32> {
+        let left = self.events.iter().find(|e| e.0 == Event::Stop)?.1 - STILL;
+        (left > 0.0).then_some(left)
+    }
+
+    /// Everyone must stand still.
+    pub fn still(&self) -> bool {
+        self.events.iter().any(|e| e.0 == Event::Stop && e.1 <= STILL)
+    }
+
+    /// Moves up to `n` of this round's points from one player to another, or to nobody.
+    fn take_points(&mut self, from: usize, to: Option<usize>, n: u16) -> u16 {
+        let p = &mut self.players[from];
+        let n = n.min(p.tally.points);
+        p.score -= n;
+        p.tally.points -= n;
+        if let Some(to) = to {
+            self.players[to].score += n;
+            self.players[to].tally.points += n;
+        }
+        n
+    }
+
+    /// Whoever leads alone is king.
+    fn crown(&mut self) {
+        let top = self.players.iter().map(|p| p.score).max().unwrap_or(0);
+        let mut lead = self.players.iter().filter(|p| p.score == top);
+        let king = lead.next().filter(|p| lead.next().is_none() && top >= KING && p.online);
+        let now = king.map(|p| p.id);
+        if now != self.king {
+            self.king = now;
+            if let Some(name) = king.map(|p| p.name.clone()) {
+                self.say(format!("{name} er konge! Dunk kongen og ta 2 poeng!"));
+            }
+        }
+    }
+
+    /// The bomb that is passed on by touch.
+    fn pass_bomb(&mut self, dt: f32) {
+        let Some((id, left, wait)) = self.potato else { return };
+        let (left, wait) = (left - dt, (wait - dt).max(0.0));
+        let Some(i) = self.players.iter().position(|p| p.id == id && p.online) else {
+            let online: Vec<_> = self.players.iter().filter(|p| p.online).map(|p| p.id).collect();
+            self.potato = fastrand::choice(online).map(|id| (id, left, 1.0));
+            return;
+        };
+        let (x, y) = (self.players[i].x, self.players[i].y);
+        self.potato = Some((id, left, wait));
+        if left <= 0.0 {
+            self.potato = None;
+            self.booms.push((x, y, 0.5));
+            // Nothing saves whoever is left with it.
+            self.players[i].power = None;
+            self.players[i].immune = 0.0;
+            self.hit(i, None, (0.0, 0.0), "sprengt");
+            self.hit_near((x, y), (12.0, 11.0), Some(i), 60.0, "sprengte");
+            let n = self.take_points(i, None, 3);
+            let name = self.players[i].name.clone();
+            let cost = if n > 0 { format!(" -{n} poeng") } else { String::new() };
+            self.say(format!("{name} satt igjen med bomba!{cost}"));
+        } else if wait <= 0.0 {
+            let touches = |p: &&Player| p.online && p.id != id && (p.x - x).abs() < 4.5 && (p.y - y).abs() < 5.5;
+            if let Some(next) = self.players.iter().find(touches) {
+                let news = format!("{} ga bomba til {}!", self.players[i].name, next.name);
+                self.potato = Some((next.id, left, 0.8));
+                self.say(news);
+            }
+        }
+    }
+
     fn calm(&mut self) {
         self.events.clear();
         self.grinch = None;
@@ -654,6 +806,7 @@ impl Game {
         self.shards.clear();
         self.bolts.clear();
         self.shout = None;
+        self.potato = None;
         self.sleigh = SLEIGH;
     }
 
@@ -684,6 +837,7 @@ impl Game {
         self.items.clear();
         self.boxes.clear();
         self.golden = 0;
+        self.photo = false;
         self.box_in = 6.0;
         (self.roll_in, self.icicle_in) = (8.0, 5.0);
         self.next_event = f32::from(self.rules.secs) - 10.0;
@@ -787,13 +941,24 @@ impl Game {
         let wind = if self.has(Event::Storm) { 13.0 * self.wind } else { 0.0 };
         let playing = self.phase == Phase::Play;
         let hurry = playing && self.left < 8.0;
+        let still = playing && self.still();
+        // A bot with the bomb runs at whoever is nearest.
+        let chase = self.potato.and_then(|(id, ..)| {
+            let me = self.players.iter().find(|p| p.id == id)?;
+            let far = |p: &&Player| (p.x - me.x).hypot(p.y - me.y);
+            let others = self.players.iter().filter(|p| p.online && p.id != id);
+            others.min_by(|a, b| far(a).total_cmp(&far(b))).map(|p| (id, (p.x, p.y)))
+        });
         let ripe = |p: &&Player| !p.carry.is_empty() && !p.safe();
         let prey: Vec<_> = self.players.iter().filter(ripe).map(|p| (p.id, p.x, p.y)).collect();
         for p in self.players.iter_mut().filter(|p| p.online) {
-            if p.bot && playing {
-                p.steer((dt, self.level), &self.items, &prey, self.sleigh, &self.boxes, hurry);
+            if p.bot && still && !p.id.is_multiple_of(4) {
+                p.dir = (0.0, 0.0);
+            } else if p.bot && playing {
+                let chase = chase.filter(|c| c.0 == p.id).map(|c| c.1);
+                p.steer((dt, self.level, chase), &self.items, &prey, self.sleigh, &self.boxes, hurry);
             }
-            p.run(dt, map, ice, wind);
+            p.run(dt, map, ice, wind, if self.potato.is_some_and(|b| b.0 == p.id) { 6.0 } else { 0.0 });
             if playing && map.hole(p.x, p.y) < 1.0 && !p.safe() {
                 p.scatter(&mut self.items, map);
                 p.tally.bumped += 1;
@@ -810,17 +975,26 @@ impl Game {
                 p.warp = 0.4;
             }
         }
-        for a in 0..self.players.len() {
-            for b in 0..self.players.len() {
-                let (hit, by) = (&self.players[b], &self.players[a]);
-                let giant = by.power == Some(Power::Giant);
-                let ramming = by.online && !by.helpless() && (by.dash > 0.0 || giant || by.power == Some(Power::Star));
-                let (rx, ry, force) = if giant { (8.0, 9.0, 60.0) } else { (4.0, 5.0, 35.0) };
-                if a != b && ramming && (hit.x - by.x).abs() < rx && (hit.y - by.y).abs() < ry {
-                    let push = (by.face.0 * force, by.face.1 * force);
-                    self.hit(b, Some(a), push, "dunket");
+        // Found first and hit after, so two who dash into each other both fall.
+        let mut hits = vec![];
+        for (a, by) in self.players.iter().enumerate().filter(|(_, p)| p.online) {
+            let giant = by.power == Some(Power::Giant);
+            let ramming = !by.helpless() && (by.dash > 0.0 || giant || by.power == Some(Power::Star));
+            // Somebody sent flying takes others along.
+            let bowling = by.stun > 0.0 && by.vx.hypot(by.vy) > 15.0;
+            if !ramming && !bowling {
+                continue;
+            }
+            let (rx, ry, force) = if giant { (8.0, 9.0, 60.0) } else { (4.0, 5.0, 35.0) };
+            let push = if ramming { (by.face.0 * force, by.face.1 * force) } else { (by.vx * 0.85, by.vy * 0.85) };
+            for (b, hit) in self.players.iter().enumerate() {
+                if a != b && (hit.x - by.x).abs() < rx && (hit.y - by.y).abs() < ry {
+                    hits.push((b, ramming.then_some(a), push));
                 }
             }
+        }
+        for (b, by, push) in hits {
+            self.hit(b, by, push, if by.is_some() { "dunket" } else { "bowlet ned" });
         }
     }
 
@@ -840,6 +1014,7 @@ impl Game {
             return false;
         }
         let lost = p.carry.len();
+        let dethroned = by.is_some() && self.king == Some(p.id);
         let stolen = by.filter(|b| {
             let thief = &self.players[*b];
             thief.has(Upgrade::Thief) && thief.carry.len() < thief.room()
@@ -850,11 +1025,15 @@ impl Game {
         (p.vx, p.vy) = push;
         p.tally.bumped += 1;
         let name = p.name.clone();
-        if let Some(b) = by {
-            let b = &mut self.players[b];
+        if let Some(at) = by {
+            let taken = if dethroned { self.take_points(i, by, 2) } else { 0 };
+            let b = &mut self.players[at];
             b.carry.extend(loot);
             b.tally.bumps += 1;
-            if lost > 0 {
+            if taken > 0 {
+                let news = format!("{} tok {taken} poeng fra kong {name}!", b.name);
+                self.say(news);
+            } else if lost > 0 {
                 let news = format!("{} {how} {name}!", b.name);
                 self.say(news);
             }
@@ -896,8 +1075,15 @@ impl Game {
                 (_, Some(b)) => b.v,
                 _ => continue,
             };
-            i.x = (i.x + v.0 * dt).clamp(3.0, W - 3.0);
-            i.y = (i.y + v.1 * dt).clamp(6.0, H - 3.0);
+            // Never into a wall, where nobody could reach it.
+            let x = (i.x + v.0 * dt).clamp(3.0, W - 3.0);
+            if !map.solid(x, i.y) {
+                i.x = x;
+            }
+            let y = (i.y + v.1 * dt).clamp(7.0, H - 3.0);
+            if !map.solid(i.x, y) {
+                i.y = y;
+            }
         }
         let mut news = None;
         let double = if self.has(Event::Double) { 2 } else { 1 };
@@ -917,9 +1103,16 @@ impl Game {
                 p.tally.parcels += p.carry.len() as u16;
                 p.cheered = p.carry.drain(..).map(u16::from).sum::<u16>() * double;
                 p.cheer = 1.2;
+                let photo = self.left <= 5.0 && !self.photo;
+                if photo {
+                    self.photo = true;
+                    p.cheered += 3;
+                }
                 p.score += p.cheered;
                 p.tally.points += p.cheered;
-                if p.cheered >= 3 {
+                if photo {
+                    news = Some(format!("På streken! {} fikk 3 ekstra!", p.name));
+                } else if p.cheered >= 3 {
                     news = Some(format!("{} fikk {} poeng!", p.name, p.cheered));
                 }
             }
@@ -927,6 +1120,7 @@ impl Game {
         if let Some(n) = news {
             self.say(n);
         }
+        self.crown();
 
         self.spawn -= dt;
         let rain = self.has(Event::Rain);
@@ -1146,8 +1340,13 @@ impl Game {
             fastrand::shuffle(&mut self.deck);
         }
         let Some(e) = self.deck.pop().filter(|e| !self.has(*e)) else { return };
-        self.events.push((e, EVENT_SECS));
+        let online: Vec<_> = self.players.iter().filter(|p| p.online).map(|p| p.id).collect();
+        if e == Event::Potato && online.len() < 2 {
+            return;
+        }
+        self.events.push((e, if e == Event::Stop { STILL + STILL_WARNING } else { EVENT_SECS }));
         match e {
+            Event::Potato => self.potato = fastrand::choice(online).map(|id| (id, EVENT_SECS, 1.0)),
             Event::Grinch => self.grinch = Some((3.0, 7.0)),
             Event::Deer | Event::Storm => {
                 // Deer already running keep their way.
@@ -1170,6 +1369,23 @@ impl Game {
             }
             Event::Runaway => self.sleigh_to = (rnd(15.0, W - 15.0), rnd(12.0, H - 12.0)),
             _ => {}
+        }
+    }
+
+    /// Turns everyone who moves when they must not to ice.
+    fn catch_movers(&mut self) {
+        // A moment's grace for slow fingers.
+        if !self.events.iter().any(|e| e.0 == Event::Stop && e.1 <= STILL - 0.4) {
+            return;
+        }
+        for i in 0..self.players.len() {
+            let p = &self.players[i];
+            if (p.dir != (0.0, 0.0) || p.dash > 0.0)
+                && !p.helpless()
+                && self.hit(i, None, (0.0, 0.0), "tatt i å bevege seg")
+            {
+                self.players[i].frozen = 2.0;
+            }
         }
     }
 
@@ -1201,6 +1417,8 @@ impl Game {
         if !self.has(Event::Grinch) {
             self.grinch = None;
         }
+        self.pass_bomb(dt);
+        self.catch_movers();
         let Some((gx, gy)) = self.grinch else { return };
         let players = self.players.iter().enumerate().filter(|(_, p)| p.online);
         let Some((i, p)) = players.max_by_key(|(_, p)| p.score) else { return };
@@ -1428,6 +1646,78 @@ mod tests {
         let new = spot(&g);
         assert!(old.iter().zip(&new).all(|(a, b)| a != b));
         assert!(old.iter().all(|a| new.contains(a)));
+    }
+
+    #[test]
+    fn knocking_over_the_king_takes_points() {
+        let mut g = playing(&["A", "B"]);
+        g.players[1].score = 6;
+        g.players[1].tally.points = 6;
+        g.step(DT);
+        assert_eq!(g.king, Some(1));
+        g.hit(1, Some(0), (0.0, 0.0), "dunket");
+        assert_eq!((g.players[0].score, g.players[1].score), (2, 4));
+    }
+
+    #[test]
+    fn the_bomb_passes_by_touch_and_blows_up_on_the_last_holder() {
+        let mut g = playing(&["A", "B"]);
+        (g.players[0].x, g.players[0].y) = (60.0, 42.0);
+        (g.players[1].x, g.players[1].y) = (63.0, 42.0);
+        (g.players[1].score, g.players[1].tally.points) = (4, 4);
+        g.potato = Some((0, 0.5, 0.0));
+        g.step(DT);
+        assert_eq!(g.potato.map(|b| b.0), Some(1));
+        for _ in 0..20 {
+            g.step(DT);
+        }
+        assert!(g.potato.is_none());
+        assert_eq!(g.players[1].score, 1);
+        assert!(g.players[0].tally.bumped == 1 && g.players[1].tally.bumped == 1);
+    }
+
+    #[test]
+    fn moving_when_the_music_stops_turns_you_to_ice() {
+        let mut g = playing(&["A", "B"]);
+        g.turn(0, 1, 0);
+        g.events.push((Event::Stop, STILL + 1.0));
+        g.step(DT);
+        assert!(g.stop_warning().is_some() && g.players[0].frozen == 0.0);
+        for _ in 0..50 {
+            g.step(DT);
+        }
+        assert!(g.still());
+        assert!(g.players[0].frozen > 0.0 && g.players[1].frozen == 0.0);
+    }
+
+    #[test]
+    fn two_who_dash_into_each_other_both_fall() {
+        let mut g = playing(&["A", "B"]);
+        (g.players[0].x, g.players[0].y) = (60.0, 42.0);
+        (g.players[1].x, g.players[1].y) = (63.0, 42.0);
+        (g.players[0].dash, g.players[1].dash) = (0.2, 0.2);
+        g.step(DT);
+        assert!(g.players.iter().all(|p| p.stun > 0.0));
+    }
+
+    #[test]
+    fn people_take_the_place_of_bots_when_it_is_full() {
+        let mut g = Game::default();
+        for _ in 0..MAX_PLAYERS {
+            g.add_bot();
+        }
+        assert!(g.join("Kari", false).is_ok());
+        assert_eq!(g.players.len(), MAX_PLAYERS);
+        assert!(g.players.iter().any(|p| p.name == "Kari" && !p.bot));
+    }
+
+    #[test]
+    fn a_state_survives_the_wire_and_a_broken_one_is_refused() {
+        let g = playing(&["A", "B"]);
+        let mut g: Game = postcard::from_bytes(&postcard::to_allocvec(&g).unwrap()).unwrap();
+        assert!(g.sane());
+        g.bolts.push((0.0, f32::INFINITY, 1.0));
+        assert!(!g.sane());
     }
 
     #[test]
