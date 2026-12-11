@@ -10,6 +10,7 @@ use std::{
 
 use crate::{
     game::Game,
+    online::{self, Place},
     proto::{self, ClientMsg, PING, PONG, PORT, ServerMsg, VERSION},
     server,
 };
@@ -24,7 +25,7 @@ struct Inbox {
 
 pub struct Client {
     pub id: u8,
-    pub ip: IpAddr,
+    pub place: Place,
     pub name: String,
     pub password: String,
     stream: TcpStream,
@@ -32,16 +33,19 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn connect(ip: IpAddr, name: &str, password: &str) -> Result<Self, String> {
-        Self::dial(ip, name, password).map_err(|e| match e.kind() {
+    pub fn connect(place: Place, name: &str, password: &str) -> Result<Self, String> {
+        Self::dial(place, name, password).map_err(|e| match e.kind() {
             io::ErrorKind::Other => e.to_string(),
             _ => "Fikk ikke kontakt med spillet.".into(),
         })
     }
 
-    fn dial(ip: IpAddr, name: &str, password: &str) -> io::Result<Self> {
+    fn dial(place: Place, name: &str, password: &str) -> io::Result<Self> {
         let wait = Duration::from_secs(4);
-        let stream = TcpStream::connect_timeout(&SocketAddr::new(ip, PORT), wait)?;
+        let stream = match &place {
+            Place::Near(ip) => TcpStream::connect_timeout(&SocketAddr::new(*ip, PORT), wait)?,
+            Place::Far(code) => online::dial(code)?,
+        };
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(wait))?;
         stream.set_write_timeout(Some(wait))?;
@@ -71,7 +75,7 @@ impl Client {
             }
             to.lock().unwrap().lost = true;
         });
-        Ok(Self { id, ip, name, password, stream, inbox })
+        Ok(Self { id, place, name, password, stream, inbox })
     }
 
     pub fn send(&self, msg: &ClientMsg) {

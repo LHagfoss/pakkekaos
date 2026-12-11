@@ -43,11 +43,20 @@ impl Server {
             serial: AtomicUsize::new(0),
         });
         let s = server.clone();
-        thread::spawn(move || s.accept(listener));
+        thread::spawn(move || s.accept(listener, false));
         let s = server.clone();
         thread::spawn(move || s.tick());
         thread::spawn(answer_pings);
         Ok(server)
+    }
+
+    /// A port for players from the internet; only this machine reaches it.
+    pub fn listen_online(self: &Arc<Self>) -> io::Result<u16> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let port = listener.local_addr()?.port();
+        let s = self.clone();
+        thread::spawn(move || s.accept(listener, true));
+        Ok(port)
     }
 
     pub fn game(&self) -> MutexGuard<'_, Game> {
@@ -58,7 +67,7 @@ impl Server {
         self.clients.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn accept(self: Arc<Self>, listener: TcpListener) {
+    fn accept(self: Arc<Self>, listener: TcpListener, online: bool) {
         for stream in listener.incoming() {
             let Ok(stream) = stream else {
                 thread::sleep(Duration::from_millis(50));
@@ -70,17 +79,18 @@ impl Server {
             }
             let s = self.clone();
             thread::spawn(move || {
-                let _ = s.serve(stream);
+                let _ = s.serve(stream, online);
                 s.connections.fetch_sub(1, Ordering::Relaxed);
             });
         }
     }
 
-    fn serve(&self, stream: TcpStream) -> io::Result<()> {
+    fn serve(&self, stream: TcpStream, online: bool) -> io::Result<()> {
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
         stream.set_write_timeout(Some(Duration::from_secs(3)))?;
-        let local = stream.peer_addr()?.ip().is_loopback();
+        // Players from the internet seem to be on this machine too.
+        let local = !online && stream.peer_addr()?.ip().is_loopback();
 
         let ClientMsg::Hello { version, name, password } = proto::recv(&stream, 1024)? else {
             return Ok(());

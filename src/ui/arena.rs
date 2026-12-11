@@ -15,6 +15,7 @@ use super::{
 use crate::{
     game::{Event, Game, H, Phase, Player, Power, W},
     level::{Level, Look, Wall},
+    online::State,
 };
 
 pub const GOLD: Rgb = [255, 205, 70];
@@ -124,12 +125,16 @@ fn power_name(p: Power) -> (&'static str, &'static str) {
 }
 
 /// What the big screen shows so people can join.
+const NO_TUNNEL: &str = "Fikk ikke åpnet. N: igjen";
+
 pub struct HostInfo<'a> {
     pub ip: &'a str,
     pub password: &'a str,
     /// The setting the host is on.
     pub at: usize,
     pub muted: bool,
+    /// The way in from the internet, or why there is none.
+    pub online: Option<Result<State, &'static str>>,
 }
 
 pub fn draw(f: &mut Frame, game: &Game, me: Option<u8>, host: Option<HostInfo>, time: f32, hint: &str) {
@@ -140,7 +145,13 @@ pub fn draw(f: &mut Frame, game: &Game, me: Option<u8>, host: Option<HostInfo>, 
         Layout::horizontal([Constraint::Fill(1), Constraint::Length(if wide { 32 } else { 0 })]).areas(body);
 
     let narrow_host = host.as_ref().filter(|_| !wide && game.phase == Phase::Lobby);
-    let join = narrow_host.map(|h| format!("IP {}   Passord: {}", h.ip, h.password));
+    let join = narrow_host.map(|h| match &h.online {
+        Some(Ok(State::Open(code, _))) => format!("{code}   Passord: {}", h.password),
+        Some(Ok(State::Opening)) => "Åpner for internett...".into(),
+        Some(Ok(State::Failed)) => NO_TUNNEL.into(),
+        Some(Err(why)) => why.to_string(),
+        None => format!("IP {}   Passord: {}", h.ip, h.password),
+    });
     header(f, head, game, me, join);
     let accent = game.events.last().map_or([90, 115, 140], |e| event_name(e.0).1);
     let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(color(accent)));
@@ -154,7 +165,7 @@ pub fn draw(f: &mut Frame, game: &Game, me: Option<u8>, host: Option<HostInfo>, 
     } else if let (true, Some(h)) = (game.adjustable() && hint.is_empty(), host) {
         // No room for the panel, so one setting at a time.
         let (name, value) = &settings(game)[h.at];
-        let start = if game.phase == Phase::Lobby { "Enter: start   B: bot" } else { "Enter: neste runde" };
+        let start = if game.phase == Phase::Lobby { "Enter: start   B: bot   N: nett" } else { "Enter: neste runde" };
         let text = format!("{start}   ▲▼ {name}: ◀ {value} ▶");
         f.render_widget(Line::from(text).centered().fg(color(GOLD)), foot);
         return;
@@ -251,9 +262,29 @@ fn panel(f: &mut Frame, area: Rect, game: &Game, me: Option<u8>, host: Option<Ho
             row("Passord", h.password),
             row("IP", h.ip),
             Line::default(),
-            Line::from("  Spille? Åpne et vindu til.").fg(color([150, 170, 190])),
-            Line::default(),
         ]);
+        let grey = |s: &str| Line::from(format!("  {s}")).fg(color([150, 170, 190]));
+        match &h.online {
+            None => lines.push(grey("N: spill over internett")),
+            Some(Ok(State::Opening)) => lines.push(grey("Åpner for internett...")),
+            Some(Ok(State::Failed)) => lines.push(grey(NO_TUNNEL)),
+            Some(Err(why)) => {
+                // "Do this first: the command"
+                lines.extend(why.split_inclusive(": ").map(grey));
+            }
+            Some(Ok(State::Open(code, copied))) => {
+                lines.push(grey(if *copied { "Kode over nett (kopiert):" } else { "Kode over nett:" }));
+                let mut rest = code.as_str();
+                while !rest.is_empty() {
+                    // The code has only ASCII. Split it at a dash.
+                    let end = if rest.len() > 28 { rest[..28].rfind('-').map_or(28, |i| i + 1) } else { rest.len() };
+                    let (part, after) = rest.split_at(end);
+                    lines.push(Line::from(format!("  {part}")).bold().fg(color(GOLD)));
+                    rest = after;
+                }
+            }
+        }
+        lines.extend([grey("Spille? Åpne et vindu til."), Line::default()]);
     }
     if let (true, Some(h)) = (game.adjustable(), &host) {
         for (i, (name, value)) in settings(game).into_iter().enumerate() {
