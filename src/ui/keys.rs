@@ -1,0 +1,168 @@
+//! Which way the player is holding.
+//!
+//! Some terminals report key releases. Apple Terminal only repeats a held key,
+//! so there a key counts as held until its repeats stop coming.
+
+use std::{
+    process::Command,
+    time::{Duration, Instant},
+};
+
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
+
+type Dir = (i8, i8);
+
+/// The shortest run a tap gives, so it is never lost between two server ticks.
+const TAP: Duration = Duration::from_millis(80);
+
+struct Held {
+    dir: Dir,
+    last: Instant,
+    /// When to let go; `None` waits for the release.
+    until: Option<Instant>,
+    /// Fast events in a row, for terminals without releases.
+    quick: u8,
+}
+
+pub struct Pad {
+    held: Vec<Held>,
+    sent: Dir,
+    releases: bool,
+    /// macOS key repeat: time before the first repeat, and between the rest.
+    first: Duration,
+    again: Duration,
+}
+
+fn setting(name: &str, default: u64) -> Duration {
+    let out = Command::new("defaults").args(["read", "-g", name]).output();
+    let ticks = out.ok().and_then(|o| String::from_utf8(o.stdout).ok()?.trim().parse().ok());
+    Duration::from_millis(ticks.unwrap_or(default).clamp(1, 60) * 1000 / 60)
+}
+
+fn direction(code: KeyCode) -> Option<Dir> {
+    Some(match code {
+        KeyCode::Up | KeyCode::Char('w' | 'W') => (0, -1),
+        KeyCode::Down | KeyCode::Char('s' | 'S') => (0, 1),
+        KeyCode::Left | KeyCode::Char('a' | 'A') => (-1, 0),
+        KeyCode::Right | KeyCode::Char('d' | 'D') => (1, 0),
+        _ => return None,
+    })
+}
+
+impl Pad {
+    pub fn new(releases: bool) -> Self {
+        let (first, again) = if releases {
+            (Duration::ZERO, Duration::ZERO)
+        } else {
+            (setting("InitialKeyRepeat", 25), setting("KeyRepeat", 6))
+        };
+        Self { held: vec![], sent: (0, 0), releases, first, again }
+    }
+
+    pub fn clear(&mut self) {
+        self.held.clear();
+    }
+
+    /// Takes a key event; false if it is not a direction.
+    pub fn key(&mut self, key: KeyEvent, now: Instant) -> bool {
+        let Some(dir) = direction(key.code) else { return false };
+        let old = self.held.iter().position(|h| h.dir == dir);
+        if !self.releases {
+            let slack = Duration::from_millis(60);
+            let old = old.map(|i| self.held.swap_remove(i)).filter(|h| h.until.is_none_or(|t| now <= t));
+            let gap = old.as_ref().map(|h| now - h.last);
+            let quick = match (gap, &old) {
+                (Some(gap), Some(h)) if gap <= self.again + slack => h.quick.saturating_add(1),
+                // About the system's first delay after a press: the key is held.
+                (Some(gap), _) if gap >= self.first * 4 / 5 => 2,
+                _ => 0,
+            };
+            let wait = if quick >= 2 { self.again } else { self.first };
+            // Only the newest key repeats, so an older one says nothing more.
+            self.held = vec![Held { dir, last: now, until: Some(now + wait + slack), quick }];
+        } else if key.kind == KeyEventKind::Release {
+            if let Some(i) = old {
+                self.held[i].until = Some(self.held[i].last + TAP);
+            }
+        } else if key.kind == KeyEventKind::Press || old.is_none() {
+            self.held.retain(|h| h.dir != dir);
+            self.held.push(Held { dir, last: now, until: None, quick: 0 });
+        }
+        true
+    }
+
+    /// The direction to send, when it is not the one sent last.
+    pub fn changed(&mut self, now: Instant) -> Option<Dir> {
+        self.held.retain(|h| h.until.is_none_or(|t| now < t));
+        // The newest key wins when two point opposite ways.
+        let newest = |f: fn(Dir) -> i8| self.held.iter().rev().map(|h| f(h.dir)).find(|v| *v != 0).unwrap_or(0);
+        let dir = (newest(|d| d.0), newest(|d| d.1));
+        (dir != self.sent).then(|| {
+            self.sent = dir;
+            dir
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::crossterm::event::KeyModifiers;
+
+    use super::*;
+
+    fn pad(releases: bool) -> Pad {
+        let ms = Duration::from_millis;
+        Pad { held: vec![], sent: (0, 0), releases, first: ms(400), again: ms(90) }
+    }
+
+    fn key(c: char, kind: KeyEventKind) -> KeyEvent {
+        KeyEvent::new_with_kind(KeyCode::Char(c), KeyModifiers::NONE, kind)
+    }
+
+    #[test]
+    fn releases_give_diagonals_and_fall_back_to_the_key_still_down() {
+        let (mut p, t) = (pad(true), Instant::now());
+        let at = |ms| t + Duration::from_millis(ms);
+        p.key(key('w', KeyEventKind::Press), at(0));
+        assert_eq!(p.changed(at(0)), Some((0, -1)));
+        p.key(key('d', KeyEventKind::Press), at(200));
+        assert_eq!(p.changed(at(200)), Some((1, -1)));
+        p.key(key('w', KeyEventKind::Release), at(400));
+        assert_eq!(p.changed(at(400)), Some((1, 0)));
+        p.key(key('d', KeyEventKind::Release), at(500));
+        assert_eq!(p.changed(at(500)), Some((0, 0)));
+    }
+
+    #[test]
+    fn a_short_tap_still_moves() {
+        let (mut p, t) = (pad(true), Instant::now());
+        p.key(key('w', KeyEventKind::Press), t);
+        p.key(key('w', KeyEventKind::Release), t + Duration::from_millis(5));
+        assert_eq!(p.changed(t + Duration::from_millis(6)), Some((0, -1)));
+        assert_eq!(p.changed(t + TAP), Some((0, 0)));
+    }
+
+    #[test]
+    fn without_releases_holding_never_stutters_and_stops_soon_after_the_last_repeat() {
+        let (mut p, t) = (pad(false), Instant::now());
+        let at = |ms| t + Duration::from_millis(ms);
+        p.key(key('w', KeyEventKind::Press), at(0));
+        assert_eq!(p.changed(at(0)), Some((0, -1)));
+        for ms in (0..20).map(|n| 400 + n * 90) {
+            assert_eq!(p.changed(at(ms)), None, "stopped at {ms}");
+            p.key(key('w', KeyEventKind::Press), at(ms));
+        }
+        let last = 400 + 19 * 90;
+        assert_eq!(p.changed(at(last + 140)), None);
+        assert_eq!(p.changed(at(last + 151)), Some((0, 0)));
+    }
+
+    #[test]
+    fn without_releases_the_newest_key_turns_at_once() {
+        let (mut p, t) = (pad(false), Instant::now());
+        p.key(key('w', KeyEventKind::Press), t);
+        p.changed(t);
+        p.key(key('d', KeyEventKind::Press), t + Duration::from_millis(50));
+        assert_eq!(p.changed(t + Duration::from_millis(50)), Some((1, 0)));
+    }
+}
