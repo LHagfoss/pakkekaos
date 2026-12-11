@@ -1,0 +1,97 @@
+name: CI and release
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  RUST_VERSION: '1.100.1'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-15, platform: macos-universal, targets: aarch64-apple-darwin x86_64-apple-darwin }
+          - { runner: ubuntu-24.04, platform: linux-x86_64, targets: x86_64-unknown-linux-gnu }
+    env:
+      TARGETS: ${{ matrix.targets }}
+      ASSET: pakkekaos-${{ matrix.platform }}.tar.gz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt --component clippy
+          rustup default "$RUST_VERSION"
+          rustup target add $TARGETS
+      - name: Check
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          bash -n scripts/install.sh
+      - name: Build
+        run: |
+          mkdir dist
+          bins=()
+          for t in $TARGETS; do
+            cargo build --locked --release --target "$t"
+            bins+=("target/$t/release/pakkekaos")
+          done
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            lipo -create "${bins[@]}" -output dist/pakkekaos
+            codesign --force --sign - dist/pakkekaos
+          else
+            cp "${bins[0]}" dist/pakkekaos
+          fi
+      - name: Verify tag matches Cargo version
+        if: github.ref_type == 'tag'
+        run: test "$(dist/pakkekaos --version)" = "pakkekaos ${GITHUB_REF_NAME#v}"
+      - name: Package and test the installer
+        run: |
+          tar -czf "dist/$ASSET" -C dist pakkekaos
+          rm dist/pakkekaos
+          (cd dist && shasum -a 256 "$ASSET" > SHA256SUMS)
+          PAKKEKAOS_INSTALL_ARTIFACTS="$PWD/dist" PAKKEKAOS_BIN_DIR="$RUNNER_TEMP/bin" bash scripts/install.sh
+          "$RUNNER_TEMP/bin/pakkekaos" --version
+          rm dist/SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pakkekaos-${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: pakkekaos-*
+          merge-multiple: true
+          path: dist
+      - name: Publish GitHub release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum pakkekaos-{macos-universal,linux-x86_64}.tar.gz > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes SHA256SUMS ./*.tar.gz

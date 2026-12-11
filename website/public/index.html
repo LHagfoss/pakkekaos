@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pakkekaos</title>
+<meta name="description" content="A frantic multiplayer Christmas party game for the terminal.">
+<style>
+  body { margin: 0; min-height: 100svh; display: grid; place-items: center; background: #0d1a14; color: #f3efe4; font: 18px/1.6 ui-monospace, Menlo, monospace; }
+  main { width: min(680px, 100% - 48px); padding: 48px 0; }
+  h1 { margin: 0; font-size: clamp(40px, 10vw, 80px); line-height: 1; letter-spacing: -.05em; color: #ff5a4f; }
+  .cmd { display: flex; gap: 12px; align-items: center; margin: 32px 0; padding: 16px; background: #07100c; border: 1px solid #2c4a3b; border-radius: 8px; }
+  code { flex: 1; overflow-x: auto; white-space: nowrap; font-size: 15px; }
+  button { font: inherit; font-size: 15px; padding: 6px 14px; border: 0; border-radius: 6px; background: #f5c451; color: #1a1405; cursor: pointer; }
+  li { margin: 6px 0; } ol { padding-left: 24px; } a { color: #f5c451; }
+</style>
+</head>
+<body>
+<main>
+  <h1>PAKKEKAOS</h1>
+  <p>Grab presents. Get them to the sleigh. Knock them out of everyone else's hands.</p>
+  <div class="cmd"><code id="c">curl -fsSL https://pakkekaos.lhagfoss.com/install | bash</code><button id="b">Copy</button></div>
+  <ol>
+    <li>Open <b>Terminal</b> (press ⌘ Space and type "terminal").</li>
+    <li>Paste the line above and press Enter.</li>
+    <li>Run the command it shows you, then choose <b>Join game</b>.</li>
+  </ol>
+  <p><a href="/github">Source on GitHub</a></p>
+</main>
+<script>
+  const b = document.getElementById('b');
+  b.onclick = async () => {
+    await navigator.clipboard.writeText(document.getElementById('c').textContent);
+    b.textContent = 'Copied';
+    setTimeout(() => b.textContent = 'Copy', 1500);
+  };
+</script>
+</body>
+</html>
