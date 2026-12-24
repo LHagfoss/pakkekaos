@@ -1838,8 +1838,10 @@ mod tests {
         g.step(DT);
         assert!(g.players[0].frozen > 0.5 && g.snowballs.is_empty());
         g.begin(Event::Snowballs);
+        fastrand::seed(1234);
         g.step(DT);
         assert!(!g.snowballs.is_empty());
+        assert_eq!(g.snowballs[0].by, u8::MAX);
     }
 
     #[test]

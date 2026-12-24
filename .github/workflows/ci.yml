@@ -51,6 +51,15 @@ jobs:
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
           bash -n scripts/install.sh
+      - name: Check browser game
+        if: matrix.platform == 'linux-x86_64'
+        working-directory: website
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo fmt --manifest-path engine/Cargo.toml -- --check
+          cargo clippy --manifest-path engine/Cargo.toml --locked --all-targets -- -D warnings
+          sh build.sh
+          node --test test.mjs
       - name: Build
         run: |
           mkdir dist

@@ -4,5 +4,8 @@
   "workers_dev": false,
   "preview_urls": false,
   "routes": [{ "pattern": "pakkekaos.lhagfoss.com", "custom_domain": true }],
+  "main": "worker.js",
+  "durable_objects": { "bindings": [{ "name": "ROOMS", "class_name": "Room" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }],
   "assets": { "directory": "./public" }
 }
