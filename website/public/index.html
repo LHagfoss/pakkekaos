@@ -1,53 +1,62 @@
 <!doctype html>
-<html lang="en">
-<head>
+<html lang="nb">
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#09162d">
+<link rel="icon" href="/gift.svg">
 <title>Pakkekaos</title>
-<meta name="description" content="A frantic multiplayer Christmas party game for the terminal.">
-<style>
-  body { margin: 0; min-height: 100svh; display: grid; place-items: center; background: #0d1a14; color: #f3efe4; font: 18px/1.6 ui-monospace, Menlo, monospace; }
-  main { width: min(680px, 100% - 48px); padding: 48px 0; }
-  h1 { margin: 0; font-size: clamp(40px, 10vw, 80px); line-height: 1; letter-spacing: -.05em; color: #ff5a4f; }
-  .cmd { display: flex; gap: 12px; align-items: center; margin: 32px 0; padding: 16px; background: #07100c; border: 1px solid #2c4a3b; border-radius: 8px; }
-  code { flex: 1; overflow-x: auto; white-space: nowrap; font-size: 15px; }
-  button { font: inherit; font-size: 15px; padding: 6px 14px; border: 0; border-radius: 6px; background: #f5c451; color: #1a1405; cursor: pointer; }
-  nav { margin: 32px 0 -20px; display: flex; gap: 8px; } nav button { background: #16281f; color: inherit; }
-  nav button[aria-pressed=true] { background: #f5c451; color: #1a1405; }
-  li { margin: 6px 0; } ol { padding-left: 24px; } a { color: #f5c451; }
-</style>
-</head>
+<link rel="stylesheet" href="style.css">
 <body>
-<main>
-  <h1>PAKKEKAOS</h1>
-  <p>Grab presents. Get them to the sleigh. Knock them out of everyone else's hands.</p>
-  <nav><button data-os="unix">Mac and Linux</button><button data-os="windows">Windows</button></nav>
-  <div class="cmd"><code id="c">curl -fsSL https://pakkekaos.lhagfoss.com/install | bash</code><button id="b">Copy</button></div>
-  <ol>
-    <li id="open">Open <b>Terminal</b> (on a Mac, press ⌘ Space and type "terminal").</li>
-    <li>Paste the line above and press Enter.</li>
-    <li>Run the command it shows you, then choose <b>Bli med</b>.</li>
-  </ol>
-  <p><a href="/github">Source on GitHub</a></p>
+<canvas id="sky" aria-hidden="true"></canvas>
+<main id="home">
+  <canvas id="logo" width="180" height="89" role="img" aria-label="Pakkekaos"></canvas>
+  <p class="tag">Sank pakker. Finn sleden. Dytt vennene dine.</p>
+  <form id="entry" class="card">
+    <label for="name">Ditt navn</label>
+    <input id="name" maxlength="10" autocomplete="nickname" placeholder="Skriv navnet ditt" required>
+    <div id="near"></div>
+    <div class="row">
+      <input id="code" aria-label="Romkode" placeholder="Romkode" autocapitalize="characters" autocomplete="off" spellcheck="false" maxlength="6">
+      <button class="gold" id="join">Bli med</button>
+    </div>
+    <div class="or">eller</div>
+    <button class="red" type="button" id="create">Lag et spill</button>
+    <button class="link" type="button" id="screen">Vis på storskjerm</button>
+    <div id="error" role="alert"></div>
+  </form>
+  <footer><button class="link" id="help">Slik spiller du</button><span>·</span><a href="/terminal">Terminal</a></footer>
 </main>
-<script>
-  const unix = [document.getElementById('c').textContent, document.getElementById('open').innerHTML];
-  const windows = ['irm https://pakkekaos.lhagfoss.com/install.ps1 | iex', 'Open <b>PowerShell</b> (press the Windows key and type "powershell").'];
-  const tabs = [...document.querySelectorAll('nav button')];
-  function show(os) {
-    const [cmd, open] = os === 'windows' ? windows : unix;
-    document.getElementById('c').textContent = cmd;
-    document.getElementById('open').innerHTML = open;
-    tabs.forEach(t => t.setAttribute('aria-pressed', t.dataset.os === os));
-  }
-  tabs.forEach(t => t.onclick = () => show(t.dataset.os));
-  show(navigator.userAgent.includes('Windows') ? 'windows' : 'unix');
-  const b = document.getElementById('b');
-  b.onclick = async () => {
-    await navigator.clipboard.writeText(document.getElementById('c').textContent);
-    b.textContent = 'Copied';
-    setTimeout(() => b.textContent = 'Copy', 1500);
-  };
-</script>
-</body>
-</html>
+<section id="room" hidden>
+  <header><button class="link" id="leave">‹ Ut</button><strong id="title"></strong><button id="share" class="link"></button></header>
+  <div class="card" id="party">
+    <div id="invite">
+      <canvas width="148" height="148" id="qr"></canvas>
+      <div><small>pakkekaos.lhagfoss.com</small><h1 id="pin"></h1><button class="link" id="copy">Kopier lenke</button></div>
+    </div>
+    <h2 id="result"></h2>
+    <div id="choices"></div>
+    <div id="roster"></div>
+    <div id="awards"></div>
+    <div id="admin">
+      <button id="start" class="red">Start spillet</button>
+      <button id="bot">+ Legg til robot</button>
+      <details id="config"><summary>Spillinnstillinger</summary><div id="settings"></div></details>
+    </div>
+    <p id="wait">Venter på verten …</p>
+  </div>
+</section>
+<section id="play" hidden>
+  <canvas id="field"></canvas>
+  <div id="hud"><button id="exit" aria-label="Meny">Ⅱ</button><b id="time"></b><span id="score"></span><span id="bag"></span></div>
+  <div id="notice"></div><div id="countdown"></div>
+  <div id="controls"><div id="stick"><i></i></div><button id="dash">STUP</button></div>
+</section>
+<dialog><h2>Slik spiller du</h2>
+  <p>Dra med venstre tommel for å løpe. Plukk opp pakker og lever dem i den røde sleden. Gull gir ekstra poeng!</p>
+  <p>Trykk <b>STUP</b> for å slå løs pakker eller befri en frossen venn. Lilla bokser gir superkrefter. Velg en oppgradering i pausen.</p>
+  <p>På tastatur bruker du WASD eller piltaster og mellomrom.</p>
+  <button id="back" class="gold">Tilbake</button><button id="quit">Forlat spillet</button>
+</dialog>
+<div id="status" hidden role="status"></div>
+<script type="module" src="app.js"></script>
+</body></html>

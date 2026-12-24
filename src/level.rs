@@ -6,7 +6,7 @@ use crate::game::{H, SLEIGH, W};
 
 type Spot = (f32, f32);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum Look {
     Crate,
     House,
@@ -15,6 +15,7 @@ pub enum Look {
 }
 
 /// A solid block: its top left corner and size.
+#[derive(serde::Serialize)]
 pub struct Wall {
     pub x: f32,
     pub y: f32,
@@ -24,6 +25,7 @@ pub struct Wall {
 }
 
 /// Carries everything on it along.
+#[derive(serde::Serialize)]
 pub struct Belt {
     pub x: f32,
     pub y: f32,
@@ -32,6 +34,7 @@ pub struct Belt {
     pub v: Spot,
 }
 
+#[derive(serde::Serialize)]
 pub struct Level {
     pub name: &'static str,
     pub ground: [u8; 3],
